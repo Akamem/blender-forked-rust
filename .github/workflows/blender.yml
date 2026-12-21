@@ -1,0 +1,78 @@
+name: Blender 5.0 Windows Physics
+on:
+  push:
+    branches: [blender-build]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 340
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Apply native physics patch to Blender 5.0.0
+        run: |
+          git -c core.autocrlf=false clone --depth 1 --branch v5.0.0 https://github.com/blender/blender.git D:\src
+          if ($LASTEXITCODE) { throw 'Clone failed' }
+          $patch = Resolve-Path Physics.patch
+          cd D:\src
+          if ((git rev-parse HEAD) -notlike 'a37564c4df7a*') { throw 'Wrong revision' }
+          git config core.autocrlf false
+          git apply --check $patch
+          if ($LASTEXITCODE) { throw 'Patch check failed' }
+          git apply $patch
+          if ($LASTEXITCODE) { throw 'Patch failed' }
+          git diff --stat
+      - name: Fetch pinned Windows libraries
+        run: |
+          cd D:\src
+          git config submodule.lib/windows_x64.update checkout
+          $env:GIT_LFS_SKIP_SMUDGE='1'
+          git submodule update --init --checkout --depth 1 lib/windows_x64
+          if ($LASTEXITCODE) { git submodule update --init --checkout lib/windows_x64 }
+          if ($LASTEXITCODE) { throw 'Libraries checkout failed' }
+          Remove-Item Env:GIT_LFS_SKIP_SMUDGE
+          git -C lib/windows_x64 lfs pull
+          if ($LASTEXITCODE) { throw 'LFS failed' }
+          Get-PSDrive D
+      - name: Compile and install Release with Visual Studio 2022
+        run: |
+          cmake -S D:\src -B D:\build -G "Visual Studio 17 2022" -A x64 -DCMAKE_INSTALL_PREFIX=D:/portable -DWITH_GTESTS=OFF -DWITH_CYCLES_CUDA_BINARIES=OFF -DWITH_CYCLES_HIP_BINARIES=OFF -DWITH_CYCLES_DEVICE_ONEAPI=OFF
+          if ($LASTEXITCODE) { throw 'Configuration failed' }
+          cmake --build D:\build --config Release --target INSTALL --parallel 2 -- /p:CL_MPCount=2
+          if ($LASTEXITCODE) { throw 'Compilation failed' }
+      - name: Validate portable binary and both simulations
+        run: |
+          $bin = @('D:\portable','D:\build\bin\Release','D:\build\bin') | Where-Object { (Test-Path "$_\blender.exe") -and (Test-Path "$_\5.0\scripts") } | Select-Object -First 1
+          if (!$bin) { throw 'Portable install missing' }
+          Copy-Item *.py,*.cmd,Physics.patch -Destination $bin
+          cd $bin
+          New-Item -ItemType Directory -Force portable,results
+          $env:BLENDER_PHYSICS_TRACE='1'
+          $env:BLENDER_PHYSICS_FAST='0'
+          function Invoke-Check($script,$name,$ref) {
+            $params = @('-b','--factory-startup','--disable-autoexec','-t','2','--python-exit-code','1','-P',$script,'--',"results\$name.npz")
+            if ($ref) { $params += $ref }
+            & .\blender.exe @params 2>&1 | Tee-Object "$name.log"
+            if ($LASTEXITCODE -or !(Test-Path "results\$name.npz")) { throw "Failed $name" }
+          }
+          Invoke-Check scene_test.py reference
+          $env:BLENDER_PHYSICS_FAST='1'
+          Invoke-Check native_test.py live_cpu
+          Invoke-Check scene_test.py cpu results\reference.npz
+          foreach ($mark in @('Soft Body grid active','Cloth rows active')) {
+            if (!(Select-String -Quiet -SimpleMatch $mark cpu.log)) { throw "Missing $mark" }
+          }
+          Get-FileHash blender.exe | Format-List | Out-File build-sha256.txt
+          "BUNDLE=$bin" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Blender-5.0-Physics-Windows-x64
+          path: ${{ env.BUNDLE }}/
+          if-no-files-found: error
+          retention-days: 3

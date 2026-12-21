@@ -1,0 +1,2707 @@
+diff --git a/source/blender/blenkernel/intern/softbody.cc b/source/blender/blenkernel/intern/softbody.cc
+--- a/source/blender/blenkernel/intern/softbody.cc
++++ b/source/blender/blenkernel/intern/softbody.cc
+@@ -25,7 +25,10 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstring>
++#include <vector>
+ #include <cstdlib>
++#include <cstdio>
+ #include <cstring>
+ 
+ #include "CLG_log.h"
+@@ -111,7 +114,159 @@
+   ReferenceState Ref;
+ };
+ 
++/* Built once per force evaluation. Cells are wider than any potential contact.
++ * Each worker owns its scratch list. No shared writes during the point scan. */
++struct PhysicsBall {float x,y,z,r;};
++bool physics_nearby(const void *, const void *,const void *,const void *,int *,unsigned,unsigned);
++class SBContactGrid {
++  std::vector<int> gpu_ids_;
++  struct Cell {
++    int x, y, z;
++  };
++  std::vector<Cell> cells_;
++  std::vector<int> head_, next_;
++
++  size_t bucket(const Cell a) const
++  {
++    return ((uint(a.x) * 73856093u) ^ (uint(a.y) * 19349663u) ^ (uint(a.z) * 83492791u)) &
++           (head_.size() - 1);
++  }
++
++ public:
++  bool build(const BodyPoint *points, const int count)
++  {
++    gpu_ids_.clear();
++    if (count < 512) {
++      return false;
++    }
++    double radius = 0;
++    for (int i = 0; i < count; ++i) {
++      const float r = points[i].colball;
++      if (!std::isfinite(r) || r < 0) {
++        return false;
++      }
++      radius = std::max(radius, double(r));
++    }
++    if (!(radius > 1e-18 && radius < 1e18)) {
++      return false;
++    }
++    const double inv = 1.0 / (2.00001 * radius);
++    size_t bins = 1;
++    while (bins < size_t(count) * 2) {
++      bins *= 2;
++    }
++    head_.assign(bins, -1);
++    next_.resize(count);
++    cells_.resize(count);
++    for (int i = 0; i < count; ++i) {
++      const float *p = points[i].pos;
++      int key[3];
++      for (int axis = 0; axis < 3; ++axis) {
++        const double x = p[axis] * inv;
++        if (!(x > -1e9 && x < 1e9)) {
++          return false;
++        }
++        key[axis] = int(std::floor(x));
++      }
++      cells_[i] = {key[0], key[1], key[2]};
++      int &first = head_[bucket(cells_[i])];
++      next_[i] = first;
++      first = i;
++    }
++    const char *mode = std::getenv("BLENDER_SOFT_CUDA");
++    if (mode && (std::strcmp(mode, "verify") == 0 || std::strcmp(mode, "on") == 0) &&
++        count <= 500000) {
++      static thread_local bool checked = false, disabled = false;
++      if (disabled) return true;
++      std::vector<PhysicsBall> balls(count);
++      for (int i = 0; i < count; ++i) {
++        const float *p = points[i].pos;
++        balls[i] = {p[0],p[1],p[2],points[i].colball};
++      }
++      gpu_ids_.resize(size_t(count)*32);
++      static_assert(sizeof(Cell)==12 && sizeof(PhysicsBall)==16);
++      bool ok = physics_nearby(balls.data(), cells_.data(), head_.data(), next_.data(),
++                               gpu_ids_.data(), uint(count), uint(bins));
++      bool useful = false;
++      if (ok && (!checked || std::strcmp(mode, "verify")==0)) {
++        std::vector<int> ref, test;
++        for (int i = 0; i < count && ok; ++i) {
++          const int *row = gpu_ids_.data()+32*i;
++          if (row[0]==-1) continue;
++          if (row[0]<1 || row[0]>31) {ok=false;break;}
++          if (!cpu_candidates(i,ref)) {
++            ref.resize(count);
++            for (int j=0;j<count;++j) ref[j]=j;
++          }
++          ref.erase(std::remove_if(ref.begin(),ref.end(),[&](int j) {
++            const float r = points[i].colball+points[j].colball;
++            for (int k=0;k<3;++k) {
++              if (std::fabs(points[i].pos[k]-points[j].pos[k])>r) return true;
++            }
++            return false;
++          }),ref.end());
++          test.assign(row+1,row+1+row[0]);
++          std::sort(test.begin(),test.end());
++          ok = ref==test;
++          useful |= test.size()>1;
++        }
++        if (ok && useful && !checked) {
++          std::fprintf(stderr,"Physics: Soft CUDA neighbors matched.\n");
++          checked = true;
++        }
++      }
++      if (!ok) {
++        gpu_ids_.clear();
++        disabled = true;
++        std::fprintf(stderr,"Physics: Soft CUDA unavailable or mismatch, using CPU grid.\n");
++      }
++    }
++    return true;
++  }
++
++  bool candidates(const int index, std::vector<int> &ids) const
++  {
++    if (!gpu_ids_.empty()) {
++      const int *row=gpu_ids_.data()+32*index;
++      if (row[0]>0 && row[0]<=31) {
++        ids.assign(row+1,row+1+row[0]);
++        std::sort(ids.begin(),ids.end());
++        if (ids.front()>=0 && ids.back()<int(cells_.size()) &&
++            std::adjacent_find(ids.begin(),ids.end())==ids.end() &&
++            std::binary_search(ids.begin(),ids.end(),index)) return true;
++      }
++    }
++    return cpu_candidates(index,ids);
++  }
++
++  /* Preserve the original point traversal and therefore floating point order.
++   * For dense cells the original scan costs less than sorting all neighbors. */
++  bool cpu_candidates(const int index, std::vector<int> &ids) const
++  {
++    const Cell home = cells_[index];
++    ids.clear();
++    for (int x = home.x - 1; x <= home.x + 1; ++x) {
++      for (int y = home.y - 1; y <= home.y + 1; ++y) {
++        for (int z = home.z - 1; z <= home.z + 1; ++z) {
++          for (int j = head_[bucket({x, y, z})]; j >= 0; j = next_[j]) {
++            const Cell a = cells_[j];
++            if (a.x == x && a.y == y && a.z == z) {
++              ids.push_back(j);
++              if (ids.size() > cells_.size() / 4) {
++                return false;
++              }
++            }
++          }
++        }
++      }
++    }
++    std::sort(ids.begin(), ids.end());
++    return true;
++  }
++};
++
+ struct SB_thread_context {
++  const SBContactGrid *grid;
+   Scene *scene;
+   Object *ob;
+   float forcetime;
+@@ -1954,7 +2109,8 @@
+                                                    ListBase *effectors,
+                                                    int do_deflector,
+                                                    float fieldfactor,
+-                                                   float windfactor)
++                                                   float windfactor,
++                                                   const SBContactGrid *grid)
+ {
+   UNUSED_VARS(ptr_to_break_func);
+   float iks;
+@@ -1986,6 +2142,7 @@
+   }
+   /* Debugging. */
+ 
++  std::vector<int> candidates;
+   bp = &sb->bpoint[ifirst];
+   for (bb = number_of_points_here; bb > 0; bb--, bp++) {
+     /* Clear forces accumulator. */
+@@ -1996,7 +2153,7 @@
+       int attached;
+       BodyPoint *obp;
+       BodySpring *bs;
+-      int c, b;
++      int b;
+       float velcenter[3], dvel[3], def[3];
+       float distance;
+       float compare;
+@@ -2004,7 +2161,10 @@
+ 
+       /* Running in a slice we must not assume anything done with obp
+        * neither alter the data of obp. */
+-      for (c = sb->totpoint, obp = sb->bpoint; c > 0; c--, obp++) {
++      const bool use_grid = grid && grid->candidates(ilast - bb, candidates);
++      const int count = use_grid ? int(candidates.size()) : sb->totpoint;
++      for (int j = 0; j < count; ++j) {
++        obp = sb->bpoint + (use_grid ? candidates[j] : j);
+         compare = (obp->colball + bp->colball);
+         sub_v3_v3v3(def, bp->pos, obp->pos);
+         /* rather check the AABBoxes before ever calculating the real distance */
+@@ -2181,7 +2341,8 @@
+                                           pctx->effectors,
+                                           pctx->do_deflector,
+                                           pctx->fieldfactor,
+-                                          pctx->windfactor);
++                                          pctx->windfactor,
++                                          pctx->grid);
+   return nullptr;
+ }
+ 
+@@ -2197,6 +2358,15 @@
+                               float windfactor)
+ {
+   UNUSED_VARS(ptr_to_break_func);
++  SBContactGrid grid;
++  const char *fast = std::getenv("BLENDER_PHYSICS_FAST");
++  const bool use_grid = fast && fast[0] == '1' && (ob->softflag & OB_SB_EDGES) &&
++                        (ob->softflag & OB_SB_SELF) && ob->soft && ob->soft->bspring &&
++                        totpoint == ob->soft->totpoint && grid.build(ob->soft->bpoint, totpoint);
++  if (use_grid && std::getenv("BLENDER_PHYSICS_TRACE")) {
++    static const int logged = std::fprintf(stderr, "Physics: Soft Body grid active.\n");
++    (void)logged;
++  }
+   ListBase threads;
+   SB_thread_context *sb_threads;
+   int i, totthread, left, dec;
+@@ -2218,6 +2388,7 @@
+   left = totpoint;
+   dec = totpoint / totthread + 1;
+   for (i = 0; i < totthread; i++) {
++    sb_threads[i].grid = use_grid ? &grid : nullptr;
+     sb_threads[i].scene = scene;
+     sb_threads[i].ob = ob;
+     sb_threads[i].forcetime = forcetime;
+diff --git a/source/blender/simulation/intern/implicit_blender.cc b/source/blender/simulation/intern/implicit_blender.cc
+--- a/source/blender/simulation/intern/implicit_blender.cc
++++ b/source/blender/simulation/intern/implicit_blender.cc
+@@ -11,6 +11,9 @@
+ #ifdef IMPLICIT_SOLVER_BLENDER
+ 
+ #  include "MEM_guardedalloc.h"
++#  include <vector>
++#  include <cstdlib>
++#  include <cstring>
+ 
+ #  include "BLI_math_geom.h"
+ #  include "BLI_math_matrix.h"
+@@ -631,7 +634,143 @@
+ /* simulator start */
+ ///////////////////////////////////////////////////////////////////
+ 
++/* Each instance belongs to one solver. Reuse row offsets only while the complete
++ * sequence of block coordinates matches. Springs can change within a frame. */
++void *physics_cuda_create(unsigned count, unsigned total);
++void physics_cuda_free(void *state);
++bool physics_cuda_multiply(void *state, const void *matrix, const void *begin, const void *middle,
++                           const void *block, const void *x, void *y);
++static_assert(sizeof(fmatrix3x3) == 64 && offsetof(fmatrix3x3, c) == 36 &&
++              offsetof(fmatrix3x3, r) == 40);
++
++struct ClothRows {
++  void *gpu = nullptr;
++  bool tried = false, first = true, check_all = true, checked = false, changed = true;
++  lfVector *probe = nullptr;
++  struct Pair {
++    uint r, c;
++  };
++  std::vector<Pair> topology;
++  std::vector<uint> begin, middle, block;
++  lfVector *scratch;
++  explicit ClothRows(uint count) : scratch(create_lfvector(size_t(count) * 5)) {}
++  ~ClothRows()
++  {
++    if (gpu) physics_cuda_free(gpu);
++    if (probe) del_lfvector(probe);
++    del_lfvector(scratch);
++  }
++  ClothRows(const ClothRows &) = delete;
++  ClothRows &operator=(const ClothRows &) = delete;
++
++  void prepare(const fmatrix3x3 *a)
++  {
++    const uint n = a[0].vcount;
++    const uint total = n + a[0].scount;
++    first = true;
++    if (!tried) {
++      tried = true;
++      if (std::getenv("BLENDER_PHYSICS_TRACE")) {
++        std::fprintf(stderr, "Physics: Cloth rows active.\n");
++      }
++      const char *mode = std::getenv("BLENDER_CLOTH_CUDA");
++      if (mode && (std::strcmp(mode, "verify") == 0 || std::strcmp(mode, "on") == 0)) {
++        check_all = std::strcmp(mode, "verify") == 0;
++        gpu = physics_cuda_create(n, total);
++        if (gpu) probe = create_lfvector(n);
++        else std::fprintf(stderr, "Physics: CUDA unavailable, using CPU rows.\n");
++      }
++    }
++    if (topology.size() == total) {
++      uint k = 0;
++      while (k < total && topology[k].r == a[k].r && topology[k].c == a[k].c) {
++        ++k;
++      }
++      if (k == total) {
++        return;
++      }
++    }
++    changed = true;
++    topology.resize(total);
++    begin.assign(n + 1, 0);
++    middle.assign(n, 0);
++    for (uint k = 0; k < total; ++k) {
++      topology[k] = {a[k].r, a[k].c};
++      ++begin[a[k].r + 1];
++      if (k >= n) {
++        ++begin[a[k].c + 1];
++        ++middle[a[k].c];
++      }
++    }
++    for (uint i = 0; i < n; ++i) {
++      begin[i + 1] += begin[i];
++      middle[i] += begin[i];
++    }
++    block.resize(begin[n]);
++    std::vector<uint> left = begin, right = middle;
++    for (uint k = 0; k < total; ++k) {
++      block[right[a[k].r]++] = k;
++      if (k >= n) {
++        block[left[a[k].c]++] = k;
++      }
++    }
++  }
++
++  void multiply(lfVector *out, const fmatrix3x3 *a, const lfVector *x)
++  {
++    bool verify = false;
++    if (gpu) {
++      verify = check_all || !checked;
++      const bool ok = physics_cuda_multiply(gpu, first ? a : nullptr,
++          changed ? begin.data() : nullptr, changed ? middle.data() : nullptr,
++          changed ? block.data() : nullptr, x, verify ? probe : out);
++      first = changed = false;
++      if (!ok) {
++        std::fprintf(stderr, "Physics: CUDA operation failed, using CPU rows.\n");
++        physics_cuda_free(gpu);
++        gpu = nullptr;
++        verify = false;
++      }
++      else if (!verify) return;
++    }
++    /* Keep both triangular sums separate, in the same order as the reference. */
++    blender::threading::parallel_for(
++        blender::IndexRange(a[0].vcount), 512, [&](const blender::IndexRange range) {
++          for (const int i : range) {
++            lfVector lower = {}, upper = {};
++            for (uint j = begin[i]; j < middle[i]; ++j) {
++              const auto &b = a[block[j]];
++              muladd_fmatrixT_fvector(lower, b.m, x[b.r]);
++            }
++            for (uint j = middle[i]; j < begin[i + 1]; ++j) {
++              const auto &b = a[block[j]];
++              muladd_fmatrix_fvector(upper, b.m, x[b.c]);
++            }
++            add_v3_v3v3(out[i], lower, upper);
++          }
++        });
++    if (verify) {
++      if (std::memcmp(probe, out, sizeof(lfVector) * a[0].vcount) != 0) {
++        std::fprintf(stderr, "Physics: CUDA mismatch, using CPU rows.\n");
++        physics_cuda_free(gpu);
++        gpu = nullptr;
++      }
++      else if (!checked && x != nullptr) {
++        /* Initial dV may be all zero. Verify the first nonzero product as well. */
++        for (uint i = 0; i < a[0].vcount; ++i) {
++          if (!is_zero_v3(out[i])) {
++            checked = true;
++            std::fprintf(stderr, "Physics: CUDA nonzero product matched.\n");
++            break;
++          }
++        }
++      }
++    }
++  }
++};
++
+ struct Implicit_Data {
++  ClothRows *rows;
+   /* inputs */
+   fmatrix3x3 *bigI;        /* identity (constant) */
+   fmatrix3x3 *tfm;         /* local coordinate transform */
+@@ -664,9 +803,18 @@
+   id->dFdV = create_bfmatrix(numverts, numsprings);
+   id->dFdX = create_bfmatrix(numverts, numsprings);
+   id->S = create_bfmatrix(numverts, 0);
+-  id->Pinv = create_bfmatrix(numverts, numsprings);
+-  id->P = create_bfmatrix(numverts, numsprings);
+-  id->bigI = create_bfmatrix(numverts, numsprings); /* TODO: 0 springs. */
++  const char *fast = std::getenv("BLENDER_PHYSICS_FAST");
++  if (fast && fast[0] == '1' && numverts >= 2048 && numverts <= 100000000 &&
++      numsprings >= 0 && numsprings <= 1000000000) {
++    id->rows = MEM_new<ClothRows>("ClothRows", uint(numverts));
++  }
++  else {
++    /* Only the legacy allocation path maintains the unused preconditioner matrices. */
++    id->Pinv = create_bfmatrix(numverts, numsprings);
++    id->P = create_bfmatrix(numverts, numsprings);
++    id->bigI = create_bfmatrix(numverts, numsprings);
++    initdiag_bfmatrix(id->bigI, I);
++  }
+   id->M = create_bfmatrix(numverts, numsprings);
+   id->X = create_lfvector(numverts);
+   id->Xnew = create_lfvector(numverts);
+@@ -677,7 +825,7 @@
+   id->dV = create_lfvector(numverts);
+   id->z = create_lfvector(numverts);
+ 
+-  initdiag_bfmatrix(id->bigI, I);
++
+ 
+   return id;
+ }
+@@ -689,9 +837,14 @@
+   del_bfmatrix(id->dFdV);
+   del_bfmatrix(id->dFdX);
+   del_bfmatrix(id->S);
+-  del_bfmatrix(id->P);
+-  del_bfmatrix(id->Pinv);
+-  del_bfmatrix(id->bigI);
++  if (id->rows) {
++    MEM_delete(id->rows);
++  }
++  else {
++    del_bfmatrix(id->P);
++    del_bfmatrix(id->Pinv);
++    del_bfmatrix(id->bigI);
++  }
+   del_bfmatrix(id->M);
+ 
+   del_lfvector(id->X);
+@@ -824,19 +977,31 @@
+                        lfVector *lB,
+                        lfVector *z,
+                        fmatrix3x3 *S,
+-                       ImplicitSolverResult *result)
++                       ImplicitSolverResult *result,
++                       ClothRows *rows)
+ {
+   /* Solves for unknown X in equation AX=B */
+   uint conjgrad_loopcount = 0, conjgrad_looplimit = 100;
+   float conjgrad_epsilon = 0.01f;
+ 
+   uint numverts = lA[0].vcount;
+-  lfVector *fB = create_lfvector(numverts);
+-  lfVector *AdV = create_lfvector(numverts);
+-  lfVector *r = create_lfvector(numverts);
+-  lfVector *c = create_lfvector(numverts);
+-  lfVector *q = create_lfvector(numverts);
+-  lfVector *s = create_lfvector(numverts);
++  if (rows) {
++    rows->prepare(lA);
++  }
++  lfVector *fB = rows ? rows->scratch : create_lfvector(numverts);
++  lfVector *AdV = rows ? fB + numverts : create_lfvector(numverts);
++  lfVector *r = rows ? AdV + numverts : create_lfvector(numverts);
++  lfVector *c = rows ? r + numverts : create_lfvector(numverts);
++  lfVector *q = rows ? c + numverts : create_lfvector(numverts);
++  lfVector *s = rows ? fB : create_lfvector(numverts); /* fB is dead after bnorm2. */
++  auto multiply = [&](lfVector *dst, lfVector *x) {
++    if (rows) {
++      rows->multiply(dst, lA, x);
++    }
++    else {
++      mul_bfmatrix_lfvector(dst, lA, x);
++    }
++  };
+   float bnorm2, delta_new, delta_old, delta_target, alpha;
+ 
+   cp_lfvector(ldV, z, numverts);
+@@ -848,7 +1013,7 @@
+   delta_target = conjgrad_epsilon * conjgrad_epsilon * bnorm2;
+ 
+   /* r = filter(B - A * dV) */
+-  mul_bfmatrix_lfvector(AdV, lA, ldV);
++  multiply(AdV, ldV);
+   sub_lfvector_lfvector(r, lB, AdV, numverts);
+   filter(r, S);
+ 
+@@ -871,7 +1036,7 @@
+ #  endif
+ 
+   while (delta_new > delta_target && conjgrad_loopcount < conjgrad_looplimit) {
+-    mul_bfmatrix_lfvector(q, lA, c);
++    multiply(q, c);
+     filter(q, S);
+ 
+     alpha = delta_new / dot_lfvector(c, q, numverts);
+@@ -897,12 +1062,14 @@
+   printf("========\n");
+ #  endif
+ 
+-  del_lfvector(fB);
+-  del_lfvector(AdV);
+-  del_lfvector(r);
+-  del_lfvector(c);
+-  del_lfvector(q);
+-  del_lfvector(s);
++  if (!rows) {
++    del_lfvector(fB);
++    del_lfvector(AdV);
++    del_lfvector(r);
++    del_lfvector(c);
++    del_lfvector(q);
++    del_lfvector(s);
++  }
+   // printf("W/O conjgrad_loopcount: %d\n", conjgrad_loopcount);
+ 
+   result->status = conjgrad_loopcount < conjgrad_looplimit ? SIM_SOLVER_SUCCESS :
+@@ -1125,14 +1292,20 @@
+ {
+   uint numverts = data->dFdV[0].vcount;
+ 
+-  lfVector *dFdXmV = create_lfvector(numverts);
++  lfVector *dFdXmV = data->rows ? data->rows->scratch : create_lfvector(numverts);
+   zero_lfvector(data->dV, numverts);
+ 
+   cp_bfmatrix(data->A, data->M);
+ 
+   subadd_bfmatrixS_bfmatrixS(data->A, data->dFdV, dt, data->dFdX, (dt * dt));
+ 
+-  mul_bfmatrix_lfvector(dFdXmV, data->dFdX, data->V);
++  if (data->rows) {
++    data->rows->prepare(data->dFdX);
++    data->rows->multiply(dFdXmV, data->dFdX, data->V);
++  }
++  else {
++    mul_bfmatrix_lfvector(dFdXmV, data->dFdX, data->V);
++  }
+ 
+   add_lfvectorS_lfvectorS(data->B, data->F, dt, dFdXmV, (dt * dt), numverts);
+ 
+@@ -1141,7 +1314,7 @@
+ #  endif
+ 
+   /* Conjugate gradient algorithm to solve Ax=b. */
+-  cg_filtered(data->dV, data->A, data->B, data->z, data->S, result);
++  cg_filtered(data->dV, data->A, data->B, data->z, data->S, result, data->rows);
+ 
+   // cg_filtered_pre(id->dV, id->A, id->B, id->z, id->S, id->P, id->Pinv, id->bigI);
+ 
+@@ -1153,7 +1326,9 @@
+   /* advance velocities */
+   add_lfvector_lfvector(data->Vnew, data->V, data->dV, numverts);
+ 
+-  del_lfvector(dFdXmV);
++  if (!data->rows) {
++    del_lfvector(dFdXmV);
++  }
+ 
+   return result->status == SIM_SOLVER_SUCCESS;
+ }
+@@ -1259,13 +1434,16 @@
+   ++data->num_blocks;
+ 
+   /* tfm and S don't have spring entries (diagonal blocks only) */
+-  init_fmatrix(data->bigI + s, v1, v2);
++
+   init_fmatrix(data->M + s, v1, v2);
+   init_fmatrix(data->dFdX + s, v1, v2);
+   init_fmatrix(data->dFdV + s, v1, v2);
+   init_fmatrix(data->A + s, v1, v2);
+-  init_fmatrix(data->P + s, v1, v2);
+-  init_fmatrix(data->Pinv + s, v1, v2);
++  if (!data->rows) {
++    init_fmatrix(data->bigI + s, v1, v2);
++    init_fmatrix(data->P + s, v1, v2);
++    init_fmatrix(data->Pinv + s, v1, v2);
++  }
+ 
+   return s;
+ }
+diff --git a/source/blender/simulation/CMakeLists.txt b/source/blender/simulation/CMakeLists.txt
+--- a/source/blender/simulation/CMakeLists.txt
++++ b/source/blender/simulation/CMakeLists.txt
+@@ -15,6 +15,7 @@
+   intern/SIM_mass_spring.cc
+   intern/hair_volume.cc
+   intern/implicit_blender.cc
++  intern/physics_cuda.cc
+   intern/implicit_eigen.cc
+ 
+   intern/ConstrainedConjugateGradient.h
+diff --git a/source/blender/simulation/intern/physics_cuda.cc b/source/blender/simulation/intern/physics_cuda.cc
+new file mode 100644
+--- /dev/null
++++ b/source/blender/simulation/intern/physics_cuda.cc
+@@ -0,0 +1,691 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Optional CUDA driver backend. No runtime or SDK link dependency.
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <new>
++#include <memory>
++#if defined(_WIN32)
++#  define WIN32_LEAN_AND_MEAN
++#  include <windows.h>
++#else
++#  include <dlfcn.h>
++#endif
++
++namespace {
++using DevicePtr = std::uint64_t;
++struct Driver {
++#if defined(_WIN32)
++  HMODULE lib = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++  FARPROC symbol(const char *name) { return lib ? GetProcAddress(lib, name) : nullptr; }
++  ~Driver() { if (lib) FreeLibrary(lib); }
++#else
++  void *lib = dlopen("libcuda.so.1", RTLD_LOCAL | RTLD_NOW);
++  void *symbol(const char *name) { return lib ? dlsym(lib, name) : nullptr; }
++  ~Driver() { if (lib) dlclose(lib); }
++#endif
++#define BIND(fn, ...) \
++  int (*fn)(__VA_ARGS__) = reinterpret_cast<int (*)(__VA_ARGS__)>(symbol(#fn))
++  BIND(cuInit, unsigned);
++  BIND(cuDeviceGet, int *, int);
++  BIND(cuDevicePrimaryCtxRetain, void **, int);
++  BIND(cuDevicePrimaryCtxRelease_v2, int);
++  BIND(cuCtxPushCurrent_v2, void *);
++  BIND(cuCtxPopCurrent_v2, void **);
++  BIND(cuModuleLoadData, void **, const void *);
++  BIND(cuModuleUnload, void *);
++  BIND(cuModuleGetFunction, void **, void *, const char *);
++  BIND(cuMemAlloc_v2, DevicePtr *, size_t);
++  BIND(cuMemFree_v2, DevicePtr);
++  BIND(cuMemcpyHtoD_v2, DevicePtr, const void *, size_t);
++  BIND(cuMemcpyDtoH_v2, void *, DevicePtr, size_t);
++  BIND(cuLaunchKernel, void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
++       unsigned, void *, void **, void **);
++#undef BIND
++  bool ready() const
++  {
++    return cuInit && cuDeviceGet && cuDevicePrimaryCtxRetain && cuDevicePrimaryCtxRelease_v2 &&
++           cuCtxPushCurrent_v2 && cuCtxPopCurrent_v2 && cuModuleLoadData && cuModuleUnload &&
++           cuModuleGetFunction && cuMemAlloc_v2 && cuMemFree_v2 && cuMemcpyHtoD_v2 &&
++           cuMemcpyDtoH_v2 && cuLaunchKernel;
++  }
++};
++struct Device {
++  Driver d;
++  int device = 0;
++  void *ctx = nullptr, *module = nullptr, *kernel = nullptr;
++  DevicePtr ptr[6] = {};
++  unsigned n = 0;
++  size_t bytes[6] = {};
++  bool init(unsigned count, unsigned total, bool contacts=false)
++  {
++    n = count;
++    if (!d.ready() || d.cuInit(0) || d.cuDeviceGet(&device, 0) ||
++        d.cuDevicePrimaryCtxRetain(&ctx, device) || d.cuCtxPushCurrent_v2(ctx)) {
++      return false;
++    }
++    static const char ptx[] = R"PTX(
++//
++// Generated by NVIDIA NVVM Compiler
++//
++// Compiler Build ID: CL-35059454
++// Cuda compilation tools, release 12.6, V12.6.85
++// Based on NVVM 7.0.1
++//
++
++.version 8.5
++.target sm_89
++.address_size 64
++
++	// .globl	cloth_product
++
++.visible .entry cloth_product(
++	.param .u64 cloth_product_param_0,
++	.param .u64 cloth_product_param_1,
++	.param .u64 cloth_product_param_2,
++	.param .u64 cloth_product_param_3,
++	.param .u64 cloth_product_param_4,
++	.param .u64 cloth_product_param_5,
++	.param .u32 cloth_product_param_6
++)
++{
++	.reg .pred 	%p<16>;
++	.reg .f32 	%f<232>;
++	.reg .b32 	%r<51>;
++	.reg .b64 	%rd<60>;
++
++
++	ld.param.u64 	%rd7, [cloth_product_param_0];
++	ld.param.u64 	%rd8, [cloth_product_param_1];
++	ld.param.u64 	%rd5, [cloth_product_param_2];
++	ld.param.u64 	%rd9, [cloth_product_param_3];
++	ld.param.u64 	%rd10, [cloth_product_param_4];
++	ld.param.u64 	%rd6, [cloth_product_param_5];
++	ld.param.u32 	%r13, [cloth_product_param_6];
++	cvta.to.global.u64 	%rd1, %rd10;
++	cvta.to.global.u64 	%rd2, %rd7;
++	cvta.to.global.u64 	%rd3, %rd9;
++	cvta.to.global.u64 	%rd4, %rd8;
++	mov.u32 	%r14, %ntid.x;
++	mov.u32 	%r15, %ctaid.x;
++	mov.u32 	%r16, %tid.x;
++	mad.lo.s32 	%r1, %r15, %r14, %r16;
++	setp.ge.u32 	%p1, %r1, %r13;
++	@%p1 bra 	$L__BB0_12;
++
++	cvta.to.global.u64 	%rd11, %rd5;
++	mul.wide.u32 	%rd12, %r1, 4;
++	add.s64 	%rd13, %rd4, %rd12;
++	ld.global.u32 	%r48, [%rd13];
++	add.s64 	%rd14, %rd11, %rd12;
++	ld.global.u32 	%r50, [%rd14];
++	setp.ge.u32 	%p2, %r48, %r50;
++	mov.f32 	%f229, 0f00000000;
++	mov.f32 	%f220, %f229;
++	mov.f32 	%f221, %f229;
++	mov.f32 	%f222, %f229;
++	@%p2 bra 	$L__BB0_6;
++
++	add.s32 	%r4, %r48, 1;
++	max.u32 	%r17, %r50, %r4;
++	sub.s32 	%r18, %r17, %r48;
++	and.b32  	%r19, %r18, 1;
++	setp.eq.b32 	%p3, %r19, 1;
++	mov.pred 	%p4, 0;
++	xor.pred  	%p5, %p3, %p4;
++	not.pred 	%p6, %p5;
++	mov.f32 	%f220, 0f00000000;
++	mov.f32 	%f221, %f220;
++	mov.f32 	%f222, %f220;
++	@%p6 bra 	$L__BB0_4;
++
++	mul.wide.u32 	%rd15, %r48, 4;
++	add.s64 	%rd16, %rd3, %rd15;
++	ld.global.u32 	%r20, [%rd16];
++	mul.wide.u32 	%rd17, %r20, 64;
++	add.s64 	%rd18, %rd2, %rd17;
++	ld.global.u32 	%r21, [%rd18+40];
++	mul.lo.s32 	%r22, %r21, 3;
++	mul.wide.u32 	%rd19, %r22, 4;
++	add.s64 	%rd20, %rd1, %rd19;
++	ld.global.f32 	%f37, [%rd18];
++	ld.global.f32 	%f38, [%rd20];
++	mul.rn.f32 	%f39, %f37, %f38;
++	ld.global.f32 	%f40, [%rd18+12];
++	ld.global.f32 	%f41, [%rd20+4];
++	mul.rn.f32 	%f42, %f40, %f41;
++	add.rn.f32 	%f43, %f39, %f42;
++	ld.global.f32 	%f44, [%rd18+24];
++	ld.global.f32 	%f45, [%rd20+8];
++	mul.rn.f32 	%f46, %f44, %f45;
++	add.rn.f32 	%f47, %f43, %f46;
++	add.rn.f32 	%f222, %f47, 0f00000000;
++	ld.global.f32 	%f48, [%rd18+4];
++	mul.rn.f32 	%f49, %f48, %f38;
++	ld.global.f32 	%f50, [%rd18+16];
++	mul.rn.f32 	%f51, %f50, %f41;
++	add.rn.f32 	%f52, %f49, %f51;
++	ld.global.f32 	%f53, [%rd18+28];
++	mul.rn.f32 	%f54, %f53, %f45;
++	add.rn.f32 	%f55, %f52, %f54;
++	add.rn.f32 	%f221, %f55, 0f00000000;
++	ld.global.f32 	%f56, [%rd18+8];
++	mul.rn.f32 	%f57, %f56, %f38;
++	ld.global.f32 	%f58, [%rd18+20];
++	mul.rn.f32 	%f59, %f58, %f41;
++	add.rn.f32 	%f60, %f57, %f59;
++	ld.global.f32 	%f61, [%rd18+32];
++	mul.rn.f32 	%f62, %f61, %f45;
++	add.rn.f32 	%f63, %f60, %f62;
++	add.rn.f32 	%f220, %f63, 0f00000000;
++	mov.u32 	%r48, %r4;
++
++$L__BB0_4:
++	setp.le.u32 	%p7, %r50, %r4;
++	@%p7 bra 	$L__BB0_6;
++
++$L__BB0_5:
++	mul.wide.u32 	%rd21, %r48, 4;
++	add.s64 	%rd22, %rd3, %rd21;
++	ld.global.u32 	%r23, [%rd22];
++	mul.wide.u32 	%rd23, %r23, 64;
++	add.s64 	%rd24, %rd2, %rd23;
++	ld.global.u32 	%r24, [%rd24+40];
++	mul.lo.s32 	%r25, %r24, 3;
++	mul.wide.u32 	%rd25, %r25, 4;
++	add.s64 	%rd26, %rd1, %rd25;
++	ld.global.f32 	%f64, [%rd24];
++	ld.global.f32 	%f65, [%rd26];
++	mul.rn.f32 	%f66, %f64, %f65;
++	ld.global.f32 	%f67, [%rd24+12];
++	ld.global.f32 	%f68, [%rd26+4];
++	mul.rn.f32 	%f69, %f67, %f68;
++	add.rn.f32 	%f70, %f66, %f69;
++	ld.global.f32 	%f71, [%rd24+24];
++	ld.global.f32 	%f72, [%rd26+8];
++	mul.rn.f32 	%f73, %f71, %f72;
++	add.rn.f32 	%f74, %f70, %f73;
++	add.rn.f32 	%f75, %f222, %f74;
++	ld.global.f32 	%f76, [%rd24+4];
++	mul.rn.f32 	%f77, %f76, %f65;
++	ld.global.f32 	%f78, [%rd24+16];
++	mul.rn.f32 	%f79, %f78, %f68;
++	add.rn.f32 	%f80, %f77, %f79;
++	ld.global.f32 	%f81, [%rd24+28];
++	mul.rn.f32 	%f82, %f81, %f72;
++	add.rn.f32 	%f83, %f80, %f82;
++	add.rn.f32 	%f84, %f221, %f83;
++	ld.global.f32 	%f85, [%rd24+8];
++	mul.rn.f32 	%f86, %f85, %f65;
++	ld.global.f32 	%f87, [%rd24+20];
++	mul.rn.f32 	%f88, %f87, %f68;
++	add.rn.f32 	%f89, %f86, %f88;
++	ld.global.f32 	%f90, [%rd24+32];
++	mul.rn.f32 	%f91, %f90, %f72;
++	add.rn.f32 	%f92, %f89, %f91;
++	add.rn.f32 	%f93, %f220, %f92;
++	add.s32 	%r26, %r48, 1;
++	mul.wide.u32 	%rd27, %r26, 4;
++	add.s64 	%rd28, %rd3, %rd27;
++	ld.global.u32 	%r27, [%rd28];
++	mul.wide.u32 	%rd29, %r27, 64;
++	add.s64 	%rd30, %rd2, %rd29;
++	ld.global.u32 	%r28, [%rd30+40];
++	mul.lo.s32 	%r29, %r28, 3;
++	mul.wide.u32 	%rd31, %r29, 4;
++	add.s64 	%rd32, %rd1, %rd31;
++	ld.global.f32 	%f94, [%rd30];
++	ld.global.f32 	%f95, [%rd32];
++	mul.rn.f32 	%f96, %f94, %f95;
++	ld.global.f32 	%f97, [%rd30+12];
++	ld.global.f32 	%f98, [%rd32+4];
++	mul.rn.f32 	%f99, %f97, %f98;
++	add.rn.f32 	%f100, %f96, %f99;
++	ld.global.f32 	%f101, [%rd30+24];
++	ld.global.f32 	%f102, [%rd32+8];
++	mul.rn.f32 	%f103, %f101, %f102;
++	add.rn.f32 	%f104, %f100, %f103;
++	add.rn.f32 	%f222, %f75, %f104;
++	ld.global.f32 	%f105, [%rd30+4];
++	mul.rn.f32 	%f106, %f105, %f95;
++	ld.global.f32 	%f107, [%rd30+16];
++	mul.rn.f32 	%f108, %f107, %f98;
++	add.rn.f32 	%f109, %f106, %f108;
++	ld.global.f32 	%f110, [%rd30+28];
++	mul.rn.f32 	%f111, %f110, %f102;
++	add.rn.f32 	%f112, %f109, %f111;
++	add.rn.f32 	%f221, %f84, %f112;
++	ld.global.f32 	%f113, [%rd30+8];
++	mul.rn.f32 	%f114, %f113, %f95;
++	ld.global.f32 	%f115, [%rd30+20];
++	mul.rn.f32 	%f116, %f115, %f98;
++	add.rn.f32 	%f117, %f114, %f116;
++	ld.global.f32 	%f118, [%rd30+32];
++	mul.rn.f32 	%f119, %f118, %f102;
++	add.rn.f32 	%f120, %f117, %f119;
++	add.rn.f32 	%f220, %f93, %f120;
++	add.s32 	%r48, %r48, 2;
++	setp.lt.u32 	%p8, %r48, %r50;
++	@%p8 bra 	$L__BB0_5;
++
++$L__BB0_6:
++	add.s32 	%r30, %r1, 1;
++	mul.wide.u32 	%rd33, %r30, 4;
++	add.s64 	%rd34, %rd4, %rd33;
++	ld.global.u32 	%r8, [%rd34];
++	setp.ge.u32 	%p9, %r50, %r8;
++	mov.f32 	%f230, %f229;
++	mov.f32 	%f231, %f229;
++	@%p9 bra 	$L__BB0_11;
++
++	add.s32 	%r9, %r50, 1;
++	max.u32 	%r31, %r8, %r9;
++	sub.s32 	%r32, %r31, %r50;
++	and.b32  	%r33, %r32, 1;
++	setp.eq.b32 	%p10, %r33, 1;
++	mov.pred 	%p11, 0;
++	xor.pred  	%p12, %p10, %p11;
++	not.pred 	%p13, %p12;
++	mov.f32 	%f229, 0f00000000;
++	mov.f32 	%f230, %f229;
++	mov.f32 	%f231, %f229;
++	@%p13 bra 	$L__BB0_9;
++
++	mul.wide.u32 	%rd35, %r50, 4;
++	add.s64 	%rd36, %rd3, %rd35;
++	ld.global.u32 	%r34, [%rd36];
++	mul.wide.u32 	%rd37, %r34, 64;
++	add.s64 	%rd38, %rd2, %rd37;
++	ld.global.u32 	%r35, [%rd38+36];
++	mul.lo.s32 	%r36, %r35, 3;
++	mul.wide.u32 	%rd39, %r36, 4;
++	add.s64 	%rd40, %rd1, %rd39;
++	ld.global.f32 	%f127, [%rd38];
++	ld.global.f32 	%f128, [%rd40];
++	mul.rn.f32 	%f129, %f127, %f128;
++	ld.global.f32 	%f130, [%rd38+4];
++	ld.global.f32 	%f131, [%rd40+4];
++	mul.rn.f32 	%f132, %f130, %f131;
++	add.rn.f32 	%f133, %f129, %f132;
++	ld.global.f32 	%f134, [%rd38+8];
++	ld.global.f32 	%f135, [%rd40+8];
++	mul.rn.f32 	%f136, %f134, %f135;
++	add.rn.f32 	%f137, %f133, %f136;
++	add.rn.f32 	%f231, %f137, 0f00000000;
++	ld.global.f32 	%f138, [%rd38+12];
++	mul.rn.f32 	%f139, %f138, %f128;
++	ld.global.f32 	%f140, [%rd38+16];
++	mul.rn.f32 	%f141, %f140, %f131;
++	add.rn.f32 	%f142, %f139, %f141;
++	ld.global.f32 	%f143, [%rd38+20];
++	mul.rn.f32 	%f144, %f143, %f135;
++	add.rn.f32 	%f145, %f142, %f144;
++	add.rn.f32 	%f230, %f145, 0f00000000;
++	ld.global.f32 	%f146, [%rd38+24];
++	mul.rn.f32 	%f147, %f146, %f128;
++	ld.global.f32 	%f148, [%rd38+28];
++	mul.rn.f32 	%f149, %f148, %f131;
++	add.rn.f32 	%f150, %f147, %f149;
++	ld.global.f32 	%f151, [%rd38+32];
++	mul.rn.f32 	%f152, %f151, %f135;
++	add.rn.f32 	%f153, %f150, %f152;
++	add.rn.f32 	%f229, %f153, 0f00000000;
++	mov.u32 	%r50, %r9;
++
++$L__BB0_9:
++	setp.le.u32 	%p14, %r8, %r9;
++	@%p14 bra 	$L__BB0_11;
++
++$L__BB0_10:
++	mul.wide.u32 	%rd41, %r50, 4;
++	add.s64 	%rd42, %rd3, %rd41;
++	ld.global.u32 	%r37, [%rd42];
++	mul.wide.u32 	%rd43, %r37, 64;
++	add.s64 	%rd44, %rd2, %rd43;
++	ld.global.u32 	%r38, [%rd44+36];
++	mul.lo.s32 	%r39, %r38, 3;
++	mul.wide.u32 	%rd45, %r39, 4;
++	add.s64 	%rd46, %rd1, %rd45;
++	ld.global.f32 	%f154, [%rd44];
++	ld.global.f32 	%f155, [%rd46];
++	mul.rn.f32 	%f156, %f154, %f155;
++	ld.global.f32 	%f157, [%rd44+4];
++	ld.global.f32 	%f158, [%rd46+4];
++	mul.rn.f32 	%f159, %f157, %f158;
++	add.rn.f32 	%f160, %f156, %f159;
++	ld.global.f32 	%f161, [%rd44+8];
++	ld.global.f32 	%f162, [%rd46+8];
++	mul.rn.f32 	%f163, %f161, %f162;
++	add.rn.f32 	%f164, %f160, %f163;
++	add.rn.f32 	%f165, %f231, %f164;
++	ld.global.f32 	%f166, [%rd44+12];
++	mul.rn.f32 	%f167, %f166, %f155;
++	ld.global.f32 	%f168, [%rd44+16];
++	mul.rn.f32 	%f169, %f168, %f158;
++	add.rn.f32 	%f170, %f167, %f169;
++	ld.global.f32 	%f171, [%rd44+20];
++	mul.rn.f32 	%f172, %f171, %f162;
++	add.rn.f32 	%f173, %f170, %f172;
++	add.rn.f32 	%f174, %f230, %f173;
++	ld.global.f32 	%f175, [%rd44+24];
++	mul.rn.f32 	%f176, %f175, %f155;
++	ld.global.f32 	%f177, [%rd44+28];
++	mul.rn.f32 	%f178, %f177, %f158;
++	add.rn.f32 	%f179, %f176, %f178;
++	ld.global.f32 	%f180, [%rd44+32];
++	mul.rn.f32 	%f181, %f180, %f162;
++	add.rn.f32 	%f182, %f179, %f181;
++	add.rn.f32 	%f183, %f229, %f182;
++	add.s32 	%r40, %r50, 1;
++	mul.wide.u32 	%rd47, %r40, 4;
++	add.s64 	%rd48, %rd3, %rd47;
++	ld.global.u32 	%r41, [%rd48];
++	mul.wide.u32 	%rd49, %r41, 64;
++	add.s64 	%rd50, %rd2, %rd49;
++	ld.global.u32 	%r42, [%rd50+36];
++	mul.lo.s32 	%r43, %r42, 3;
++	mul.wide.u32 	%rd51, %r43, 4;
++	add.s64 	%rd52, %rd1, %rd51;
++	ld.global.f32 	%f184, [%rd50];
++	ld.global.f32 	%f185, [%rd52];
++	mul.rn.f32 	%f186, %f184, %f185;
++	ld.global.f32 	%f187, [%rd50+4];
++	ld.global.f32 	%f188, [%rd52+4];
++	mul.rn.f32 	%f189, %f187, %f188;
++	add.rn.f32 	%f190, %f186, %f189;
++	ld.global.f32 	%f191, [%rd50+8];
++	ld.global.f32 	%f192, [%rd52+8];
++	mul.rn.f32 	%f193, %f191, %f192;
++	add.rn.f32 	%f194, %f190, %f193;
++	add.rn.f32 	%f231, %f165, %f194;
++	ld.global.f32 	%f195, [%rd50+12];
++	mul.rn.f32 	%f196, %f195, %f185;
++	ld.global.f32 	%f197, [%rd50+16];
++	mul.rn.f32 	%f198, %f197, %f188;
++	add.rn.f32 	%f199, %f196, %f198;
++	ld.global.f32 	%f200, [%rd50+20];
++	mul.rn.f32 	%f201, %f200, %f192;
++	add.rn.f32 	%f202, %f199, %f201;
++	add.rn.f32 	%f230, %f174, %f202;
++	ld.global.f32 	%f203, [%rd50+24];
++	mul.rn.f32 	%f204, %f203, %f185;
++	ld.global.f32 	%f205, [%rd50+28];
++	mul.rn.f32 	%f206, %f205, %f188;
++	add.rn.f32 	%f207, %f204, %f206;
++	ld.global.f32 	%f208, [%rd50+32];
++	mul.rn.f32 	%f209, %f208, %f192;
++	add.rn.f32 	%f210, %f207, %f209;
++	add.rn.f32 	%f229, %f183, %f210;
++	add.s32 	%r50, %r50, 2;
++	setp.lt.u32 	%p15, %r50, %r8;
++	@%p15 bra 	$L__BB0_10;
++
++$L__BB0_11:
++	cvta.to.global.u64 	%rd53, %rd6;
++	mul.lo.s32 	%r44, %r1, 3;
++	mul.wide.u32 	%rd54, %r44, 4;
++	add.s64 	%rd55, %rd53, %rd54;
++	add.rn.f32 	%f211, %f222, %f231;
++	st.global.f32 	[%rd55], %f211;
++	add.s32 	%r45, %r44, 1;
++	mul.wide.u32 	%rd56, %r45, 4;
++	add.s64 	%rd57, %rd53, %rd56;
++	add.rn.f32 	%f212, %f221, %f230;
++	st.global.f32 	[%rd57], %f212;
++	add.s32 	%r46, %r44, 2;
++	mul.wide.u32 	%rd58, %r46, 4;
++	add.s64 	%rd59, %rd53, %rd58;
++	add.rn.f32 	%f213, %f220, %f229;
++	st.global.f32 	[%rd59], %f213;
++
++$L__BB0_12:
++	ret;
++
++}
++
++
++)PTX";
++    static const char near_ptx[] = R"PTX(//
++// Generated by NVIDIA NVVM Compiler
++//
++// Compiler Build ID: CL-35059454
++// Cuda compilation tools, release 12.6, V12.6.85
++// Based on NVVM 7.0.1
++//
++
++.version 8.5
++.target sm_89
++.address_size 64
++
++	// .globl	nearby
++
++.visible .entry nearby(
++	.param .u64 nearby_param_0,
++	.param .u64 nearby_param_1,
++	.param .u64 nearby_param_2,
++	.param .u64 nearby_param_3,
++	.param .u64 nearby_param_4,
++	.param .u32 nearby_param_5,
++	.param .u32 nearby_param_6
++)
++{
++	.reg .pred 	%p<16>;
++	.reg .f32 	%f<16>;
++	.reg .b32 	%r<51>;
++	.reg .b64 	%rd<28>;
++
++
++	ld.param.u64 	%rd11, [nearby_param_0];
++	ld.param.u64 	%rd12, [nearby_param_1];
++	ld.param.u64 	%rd8, [nearby_param_2];
++	ld.param.u64 	%rd9, [nearby_param_3];
++	ld.param.u64 	%rd10, [nearby_param_4];
++	ld.param.u32 	%r27, [nearby_param_5];
++	ld.param.u32 	%r26, [nearby_param_6];
++	cvta.to.global.u64 	%rd1, %rd11;
++	cvta.to.global.u64 	%rd2, %rd12;
++	mov.u32 	%r28, %ntid.x;
++	mov.u32 	%r29, %ctaid.x;
++	mov.u32 	%r30, %tid.x;
++	mad.lo.s32 	%r1, %r29, %r28, %r30;
++	setp.ge.u32 	%p1, %r1, %r27;
++	@%p1 bra 	$L__BB0_16;
++
++	mul.wide.u32 	%rd13, %r1, 12;
++	add.s64 	%rd14, %rd2, %rd13;
++	mul.wide.u32 	%rd15, %r1, 16;
++	add.s64 	%rd16, %rd1, %rd15;
++	ld.global.f32 	%f1, [%rd16];
++	ld.global.f32 	%f2, [%rd16+4];
++	ld.global.f32 	%f3, [%rd16+8];
++	ld.global.f32 	%f4, [%rd16+12];
++	shl.b32 	%r32, %r1, 5;
++	cvta.to.global.u64 	%rd17, %rd10;
++	mul.wide.u32 	%rd18, %r32, 4;
++	add.s64 	%rd3, %rd17, %rd18;
++	ld.global.u32 	%r2, [%rd14];
++	add.s32 	%r41, %r2, -1;
++	ld.global.u32 	%r4, [%rd14+4];
++	add.s32 	%r5, %r4, -1;
++	ld.global.u32 	%r6, [%rd14+8];
++	add.s32 	%r7, %r6, -1;
++	cvta.to.global.u64 	%rd4, %rd8;
++	cvta.to.global.u64 	%rd5, %rd9;
++	mov.u32 	%r49, 0;
++
++$L__BB0_2:
++	mul.lo.s32 	%r10, %r41, 73856093;
++	mov.u32 	%r43, %r5;
++
++$L__BB0_3:
++	mul.lo.s32 	%r33, %r43, 19349663;
++	xor.b32  	%r13, %r33, %r10;
++	mov.u32 	%r45, %r7;
++
++$L__BB0_4:
++	mul.lo.s32 	%r34, %r45, 83492791;
++	xor.b32  	%r35, %r13, %r34;
++	and.b32  	%r36, %r35, %r26;
++	mul.wide.u32 	%rd19, %r36, 4;
++	add.s64 	%rd20, %rd4, %rd19;
++	ld.global.u32 	%r47, [%rd20];
++	setp.lt.s32 	%p2, %r47, 0;
++	@%p2 bra 	$L__BB0_12;
++
++$L__BB0_5:
++	cvt.s64.s32 	%rd6, %r47;
++	mul.wide.s32 	%rd21, %r47, 12;
++	add.s64 	%rd22, %rd2, %rd21;
++	ld.global.u32 	%r37, [%rd22];
++	setp.ne.s32 	%p3, %r37, %r41;
++	ld.global.u32 	%r38, [%rd22+4];
++	setp.ne.s32 	%p4, %r38, %r43;
++	or.pred  	%p5, %p3, %p4;
++	ld.global.u32 	%r39, [%rd22+8];
++	setp.ne.s32 	%p6, %r39, %r45;
++	or.pred  	%p7, %p5, %p6;
++	@%p7 bra 	$L__BB0_11;
++
++	shl.b64 	%rd23, %rd6, 4;
++	add.s64 	%rd7, %rd1, %rd23;
++	ld.global.f32 	%f6, [%rd7+12];
++	add.rn.f32 	%f5, %f4, %f6;
++	ld.global.f32 	%f7, [%rd7];
++	sub.rn.f32 	%f8, %f7, %f1;
++	abs.f32 	%f9, %f8;
++	setp.gt.f32 	%p8, %f9, %f5;
++	@%p8 bra 	$L__BB0_11;
++
++	ld.global.f32 	%f10, [%rd7+4];
++	sub.rn.f32 	%f11, %f10, %f2;
++	abs.f32 	%f12, %f11;
++	setp.gt.f32 	%p9, %f12, %f5;
++	@%p9 bra 	$L__BB0_11;
++
++	ld.global.f32 	%f13, [%rd7+8];
++	sub.rn.f32 	%f14, %f13, %f3;
++	abs.f32 	%f15, %f14;
++	setp.gt.f32 	%p10, %f15, %f5;
++	@%p10 bra 	$L__BB0_11;
++
++	setp.eq.s32 	%p11, %r49, 31;
++	@%p11 bra 	$L__BB0_17;
++
++	add.s32 	%r49, %r49, 1;
++	mul.wide.s32 	%rd24, %r49, 4;
++	add.s64 	%rd25, %rd3, %rd24;
++	st.global.u32 	[%rd25], %r47;
++
++$L__BB0_11:
++	shl.b64 	%rd26, %rd6, 2;
++	add.s64 	%rd27, %rd5, %rd26;
++	ld.global.u32 	%r47, [%rd27];
++	setp.gt.s32 	%p12, %r47, -1;
++	@%p12 bra 	$L__BB0_5;
++
++$L__BB0_12:
++	add.s32 	%r23, %r45, 1;
++	setp.le.s32 	%p13, %r45, %r6;
++	mov.u32 	%r45, %r23;
++	@%p13 bra 	$L__BB0_4;
++
++	add.s32 	%r24, %r43, 1;
++	setp.le.s32 	%p14, %r43, %r4;
++	mov.u32 	%r43, %r24;
++	@%p14 bra 	$L__BB0_3;
++
++	add.s32 	%r25, %r41, 1;
++	setp.le.s32 	%p15, %r41, %r2;
++	mov.u32 	%r41, %r25;
++	@%p15 bra 	$L__BB0_2;
++
++	st.global.u32 	[%rd3], %r49;
++	bra.uni 	$L__BB0_16;
++
++$L__BB0_17:
++	mov.u32 	%r40, -1;
++	st.global.u32 	[%rd3], %r40;
++
++$L__BB0_16:
++	ret;
++
++}
++
++)PTX";
++    bool ok = !d.cuModuleLoadData(&module, contacts ? near_ptx : ptx) &&
++              !d.cuModuleGetFunction(&kernel, module, contacts ? "nearby" : "cloth_product");
++    bytes[0] = size_t(total)*64;
++    bytes[1] = (size_t(n)+1)*4;
++    bytes[2] = size_t(n)*4;
++    bytes[3] = (size_t(total)*2-n)*4;
++    bytes[4] = bytes[5] = size_t(n)*12;
++    if (contacts) {
++      bytes[0]=16*n;bytes[1]=12*n;bytes[2]=4*total;bytes[3]=4*n;bytes[4]=128*n;
++    }
++    for (int i = 0; i < (contacts ? 5 : 6) && ok; ++i) ok = !d.cuMemAlloc_v2(&ptr[i], bytes[i]);
++    void *old = nullptr;
++    return !d.cuCtxPopCurrent_v2(&old) && ok;
++  }
++  ~Device()
++  {
++    if (!ctx) return;
++    if (!d.cuCtxPushCurrent_v2(ctx)) {
++      for (auto v : ptr) if (v) d.cuMemFree_v2(v);
++      if (module) d.cuModuleUnload(module);
++      void *old = nullptr;
++      d.cuCtxPopCurrent_v2(&old);
++    }
++    d.cuDevicePrimaryCtxRelease_v2(device);
++  }
++};
++}  // namespace
++
++void *physics_cuda_create(unsigned count, unsigned total)
++{
++  Device *gpu = new (std::nothrow) Device;
++  if (gpu && gpu->init(count, total)) return gpu;
++  delete gpu;
++  return nullptr;
++}
++void physics_cuda_free(void *state) { delete static_cast<Device *>(state); }
++
++bool physics_cuda_multiply(void *state, const void *matrix, const void *begin, const void *middle,
++                           const void *block, const void *x, void *y)
++{
++  Device &g = *static_cast<Device *>(state);
++  auto &d = g.d;
++  if (d.cuCtxPushCurrent_v2(g.ctx)) return false;
++  const void *src[] = {matrix,begin,middle,block,x};
++  void *args[] = {&g.ptr[0],&g.ptr[1],&g.ptr[2],&g.ptr[3],&g.ptr[4],&g.ptr[5],&g.n};
++  bool ok = true;
++  for (int i = 0; i < 5 && ok; ++i) {
++    if (src[i]) ok = !d.cuMemcpyHtoD_v2(g.ptr[i],src[i],g.bytes[i]);
++  }
++  if (ok) ok = !d.cuLaunchKernel(g.kernel,(g.n+127)/128,1,1,128,1,1,0,nullptr,args,nullptr);
++  if (ok) ok = !d.cuMemcpyDtoH_v2(y,g.ptr[5],g.bytes[5]);
++  void *old = nullptr;
++  return !d.cuCtxPopCurrent_v2(&old) && ok;
++}
++bool physics_nearby(const void *balls,const void *cells,const void *heads,const void *next,
++                    int *rows,unsigned n,unsigned bins)
++{
++  static thread_local std::unique_ptr<Device> cache;
++  if (!cache || cache->n!=n || cache->bytes[2]!=size_t(bins)*4) {
++    std::unique_ptr<Device> candidate(new Device);
++    if (!candidate->init(n,bins,true)) return false;
++    cache=std::move(candidate);
++  }
++  Device &g=*cache;
++  Driver &d=g.d;
++  if(d.cuCtxPushCurrent_v2(g.ctx))return false;
++  const void *input[]={balls,cells,heads,next};
++  bool ok=true;
++  for(int k=0;k<4 && ok;k++) ok=!d.cuMemcpyHtoD_v2(g.ptr[k],input[k],g.bytes[k]);
++  unsigned mask=bins-1;
++  void *args[]={&g.ptr[0],&g.ptr[1],&g.ptr[2],&g.ptr[3],&g.ptr[4],&n,&mask};
++  if(ok)ok=!d.cuLaunchKernel(g.kernel,(n+127)/128,1,1,128,1,1,0,nullptr,args,nullptr);
++  if(ok)ok=!d.cuMemcpyDtoH_v2(rows,g.ptr[4],g.bytes[4]);
++  void *old=nullptr;
++  return !d.cuCtxPopCurrent_v2(&old)&&ok;
++}
+diff --git a/source/blender/makesdna/DNA_modifier_types.h b/source/blender/makesdna/DNA_modifier_types.h
+--- a/source/blender/makesdna/DNA_modifier_types.h
++++ b/source/blender/makesdna/DNA_modifier_types.h
+@@ -130,6 +130,7 @@
+   eModifierType_GreasePencilBuild = 84,
+   eModifierType_GreasePencilSimplify = 85,
+   eModifierType_GreasePencilTexture = 86,
++  eModifierType_LivePhysics = 87,
+   NUM_MODIFIER_TYPES,
+ } ModifierType;
+ 
+@@ -765,6 +766,13 @@
+   MOD_DECIM_MODE_DISSOLVE = 2,
+ } DecimateModifierMode;
+ 
++typedef struct LivePhysicsModifierData {
++  ModifierData modifier;
++  char defgrp_name[64];
++  float drive, travel, stiffness, damping, gravity;
++  short flag, substeps;
++} LivePhysicsModifierData;
++
+ typedef struct SmoothModifierData {
+   ModifierData modifier;
+   float fac;
+diff --git a/source/blender/modifiers/MOD_modifiertypes.hh b/source/blender/modifiers/MOD_modifiertypes.hh
+--- a/source/blender/modifiers/MOD_modifiertypes.hh
++++ b/source/blender/modifiers/MOD_modifiertypes.hh
+@@ -28,6 +28,7 @@
+ extern ModifierTypeInfo modifierType_EdgeSplit;
+ extern ModifierTypeInfo modifierType_Displace;
+ extern ModifierTypeInfo modifierType_UVProject;
++extern ModifierTypeInfo modifierType_LivePhysics;
+ extern ModifierTypeInfo modifierType_Smooth;
+ extern ModifierTypeInfo modifierType_Cast;
+ extern ModifierTypeInfo modifierType_MeshDeform;
+diff --git a/source/blender/modifiers/intern/MOD_util.cc b/source/blender/modifiers/intern/MOD_util.cc
+--- a/source/blender/modifiers/intern/MOD_util.cc
++++ b/source/blender/modifiers/intern/MOD_util.cc
+@@ -214,6 +214,7 @@
+   INIT_TYPE(Displace);
+   INIT_TYPE(UVProject);
+   INIT_TYPE(Decimate);
++  INIT_TYPE(LivePhysics);
+   INIT_TYPE(Smooth);
+   INIT_TYPE(Cast);
+   INIT_TYPE(Wave);
+diff --git a/source/blender/modifiers/CMakeLists.txt b/source/blender/modifiers/CMakeLists.txt
+--- a/source/blender/modifiers/CMakeLists.txt
++++ b/source/blender/modifiers/CMakeLists.txt
+@@ -89,6 +89,9 @@
+   intern/MOD_shrinkwrap.cc
+   intern/MOD_simpledeform.cc
+   intern/MOD_skin.cc
++  intern/MOD_live_engine.cc
++  intern/MOD_live_engine.hh
++  intern/MOD_live_physics.cc
+   intern/MOD_smooth.cc
+   intern/MOD_softbody.cc
+   intern/MOD_solidify.cc
+diff --git a/source/blender/makesrna/intern/rna_modifier.cc b/source/blender/makesrna/intern/rna_modifier.cc
+--- a/source/blender/makesrna/intern/rna_modifier.cc
++++ b/source/blender/makesrna/intern/rna_modifier.cc
+@@ -315,6 +315,7 @@
+      ICON_MOD_SIMPLEDEFORM,
+      "Simple Deform",
+      "Deform the shape by twisting, bending, tapering or stretching"},
++    {eModifierType_LivePhysics, "LIVE_PHYSICS", ICON_MOD_SOFT, "Live Physics", "Viewport secondary motion"},
+     {eModifierType_Smooth,
+      "SMOOTH",
+      ICON_MOD_SMOOTH,
+@@ -1010,6 +1011,7 @@
+ RNA_MOD_VGROUP_NAME_SET(NormalEdit, defgrp_name);
+ RNA_MOD_VGROUP_NAME_SET(Shrinkwrap, vgroup_name);
+ RNA_MOD_VGROUP_NAME_SET(SimpleDeform, vgroup_name);
++RNA_MOD_VGROUP_NAME_SET(LivePhysics, defgrp_name);
+ RNA_MOD_VGROUP_NAME_SET(Smooth, defgrp_name);
+ RNA_MOD_VGROUP_NAME_SET(Solidify, defgrp_name);
+ RNA_MOD_VGROUP_NAME_SET(Solidify, shell_defgrp_name);
+@@ -4017,6 +4019,73 @@
+   RNA_define_lib_overridable(false);
+ }
+ 
++static void rna_def_modifier_live_physics(BlenderRNA *brna)
++{
++  StructRNA *srna;
++  PropertyRNA *prop;
++
++  srna = RNA_def_struct(brna, "LivePhysicsModifier", "Modifier");
++  RNA_def_struct_ui_text(srna, "Live Physics Modifier", "Live secondary motion for viewport playback");
++  RNA_def_struct_sdna(srna, "LivePhysicsModifierData");
++  RNA_def_struct_ui_icon(srna, ICON_MOD_SOFT);
++
++  RNA_define_lib_overridable(true);
++
++  prop = RNA_def_property(srna, "use_cuda", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(prop, nullptr, "flag", 2);
++  RNA_def_property_ui_text(prop, "CUDA", "");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++  prop = RNA_def_property(srna, "cloth_mode", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(prop, nullptr, "flag", 4);
++  RNA_def_property_ui_text(prop, "Cloth Mode", "");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++  prop = RNA_def_property(srna, "drive", PROP_FLOAT, PROP_NONE);
++  RNA_def_property_range(prop, 0, 2);
++  RNA_def_property_float_default(prop, 0.8);
++  RNA_def_property_ui_text(prop, "Drive", "");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++  prop = RNA_def_property(srna, "travel", PROP_FLOAT, PROP_NONE);
++  RNA_def_property_range(prop, 0.001, 1);
++  RNA_def_property_float_default(prop, 0.025);
++  RNA_def_property_ui_text(prop, "Travel", "");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++  prop = RNA_def_property(srna, "stiffness", PROP_FLOAT, PROP_NONE);
++  RNA_def_property_range(prop, 0.05, 4);
++  RNA_def_property_float_default(prop, 1);
++  RNA_def_property_ui_text(prop, "Stiffness", "");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++  prop = RNA_def_property(srna, "damping", PROP_FLOAT, PROP_NONE);
++  RNA_def_property_range(prop, 0.1, 5);
++  RNA_def_property_float_default(prop, 1);
++  RNA_def_property_ui_text(prop, "Damping", "");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++  prop = RNA_def_property(srna, "gravity", PROP_FLOAT, PROP_NONE);
++  RNA_def_property_range(prop, 0, 3);
++  RNA_def_property_float_default(prop, 1);
++  RNA_def_property_ui_text(prop, "Gravity", "");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++  prop = RNA_def_property(srna, "substeps", PROP_INT, PROP_NONE);
++  RNA_def_property_range(prop, 0, 16);
++  RNA_def_property_int_default(prop, 0);
++  RNA_def_property_ui_text(prop, "Substeps", "");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++  prop = RNA_def_property(srna, "vertex_group", PROP_STRING, PROP_NONE);
++  RNA_def_property_string_sdna(prop, nullptr, "defgrp_name");
++  RNA_def_property_ui_text(
++      prop,
++      "Vertex Group",
++      "Name of Vertex Group which determines influence of modifier per point");
++  RNA_def_property_string_funcs(prop, nullptr, nullptr, "rna_LivePhysicsModifier_defgrp_name_set");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++
++  prop = RNA_def_property(srna, "invert_vertex_group", PROP_BOOLEAN, PROP_NONE);
++  RNA_def_property_boolean_sdna(prop, nullptr, "flag", 1);
++  RNA_def_property_ui_text(prop, "Invert", "Invert vertex group influence");
++  RNA_def_property_update(prop, 0, "rna_Modifier_update");
++
++  RNA_define_lib_overridable(false);
++}
++
+ static void rna_def_modifier_smooth(BlenderRNA *brna)
+ {
+   StructRNA *srna;
+@@ -11323,6 +11392,7 @@
+   rna_def_modifier_edgesplit(brna);
+   rna_def_modifier_displace(brna);
+   rna_def_modifier_uvproject(brna);
++  rna_def_modifier_live_physics(brna);
+   rna_def_modifier_smooth(brna);
+   rna_def_modifier_correctivesmooth(brna);
+   rna_def_modifier_cast(brna);
+diff --git a/scripts/startup/bl_ui/properties_data_modifier.py b/scripts/startup/bl_ui/properties_data_modifier.py
+--- a/scripts/startup/bl_ui/properties_data_modifier.py
++++ b/scripts/startup/bl_ui/properties_data_modifier.py
+@@ -214,6 +214,7 @@
+             self.operator_modifier_add(layout, 'HOOK')
+         if ob_type == 'MESH':
+             self.operator_modifier_add(layout, 'LAPLACIANDEFORM')
++            self.operator_modifier_add(layout, 'LIVE_PHYSICS')
+         if ob_type in {'MESH', 'CURVE', 'FONT', 'SURFACE', 'LATTICE'}:
+             self.operator_modifier_add(layout, 'LATTICE')
+             self.operator_modifier_add(layout, 'MESH_DEFORM')
+diff --git a/source/blender/modifiers/intern/MOD_live_engine.cc b/source/blender/modifiers/intern/MOD_live_engine.cc
+new file mode 100644
+--- /dev/null
++++ b/source/blender/modifiers/intern/MOD_live_engine.cc
+@@ -0,0 +1,1039 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <cmath>
++#include <vector>
++#include <algorithm>
++#include <cstring>
++#include "MOD_live_engine.hh"
++#include <memory>
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Optional CUDA driver backend. No runtime or SDK link dependency.
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <new>
++#if defined(_WIN32)
++#  define WIN32_LEAN_AND_MEAN
++#  include <windows.h>
++#else
++#  include <dlfcn.h>
++#endif
++
++namespace {
++using DevicePtr = std::uint64_t;
++struct Driver {
++#if defined(_WIN32)
++  HMODULE lib = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++  FARPROC symbol(const char *name) { return lib ? GetProcAddress(lib, name) : nullptr; }
++  ~Driver() { if (lib) FreeLibrary(lib); }
++#else
++  void *lib = dlopen("libcuda.so.1", RTLD_LOCAL | RTLD_NOW);
++  void *symbol(const char *name) { return lib ? dlsym(lib, name) : nullptr; }
++  ~Driver() { if (lib) dlclose(lib); }
++#endif
++#define BIND(fn, ...) \
++  int (*fn)(__VA_ARGS__) = reinterpret_cast<int (*)(__VA_ARGS__)>(symbol(#fn))
++  BIND(cuInit, unsigned);
++  BIND(cuDeviceGet, int *, int);
++  BIND(cuDevicePrimaryCtxRetain, void **, int);
++  BIND(cuDevicePrimaryCtxRelease_v2, int);
++  BIND(cuCtxPushCurrent_v2, void *);
++  BIND(cuCtxPopCurrent_v2, void **);
++  BIND(cuModuleLoadData, void **, const void *);
++  BIND(cuModuleUnload, void *);
++  BIND(cuModuleGetFunction, void **, void *, const char *);
++  BIND(cuMemAlloc_v2, DevicePtr *, size_t);
++  BIND(cuMemFree_v2, DevicePtr);
++  BIND(cuMemcpyHtoD_v2, DevicePtr, const void *, size_t);
++  BIND(cuMemcpyDtoH_v2, void *, DevicePtr, size_t);
++  BIND(cuLaunchKernel, void *, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
++       unsigned, void *, void **, void **);
++#undef BIND
++  bool ready() const
++  {
++    return cuInit && cuDeviceGet && cuDevicePrimaryCtxRetain && cuDevicePrimaryCtxRelease_v2 &&
++           cuCtxPushCurrent_v2 && cuCtxPopCurrent_v2 && cuModuleLoadData && cuModuleUnload &&
++           cuModuleGetFunction && cuMemAlloc_v2 && cuMemFree_v2 && cuMemcpyHtoD_v2 &&
++           cuMemcpyDtoH_v2 && cuLaunchKernel;
++  }
++};
++struct Device {
++  Driver d;
++  int device = 0;
++  void *ctx = nullptr, *module = nullptr, *kernel = nullptr;
++  DevicePtr ptr[6] = {};
++  unsigned n = 0;
++  size_t bytes[6] = {};
++  bool init(unsigned count, unsigned total)
++  {
++    n = count;
++    if (!d.ready() || d.cuInit(0) || d.cuDeviceGet(&device, 0) ||
++        d.cuDevicePrimaryCtxRetain(&ctx, device) || d.cuCtxPushCurrent_v2(ctx)) {
++      return false;
++    }
++    static const char ptx[] = R"PTX(
++//
++// Generated by NVIDIA NVVM Compiler
++//
++// Compiler Build ID: CL-35059454
++// Cuda compilation tools, release 12.6, V12.6.85
++// Based on NVVM 7.0.1
++//
++
++.version 8.5
++.target sm_89
++.address_size 64
++
++	// .globl	relax
++
++.visible .entry relax(
++	.param .u64 relax_param_0,
++	.param .u64 relax_param_1,
++	.param .u64 relax_param_2,
++	.param .u32 relax_param_3,
++	.param .u32 relax_param_4,
++	.param .u32 relax_param_5,
++	.param .f32 relax_param_6,
++	.param .f32 relax_param_7,
++	.param .f32 relax_param_8,
++	.param .f32 relax_param_9,
++	.param .f32 relax_param_10,
++	.param .f32 relax_param_11
++)
++{
++	.reg .pred 	%p<30>;
++	.reg .f32 	%f<563>;
++	.reg .b32 	%r<58>;
++	.reg .b64 	%rd<107>;
++
++
++	ld.param.u64 	%rd29, [relax_param_0];
++	ld.param.u64 	%rd31, [relax_param_2];
++	ld.param.u32 	%r13, [relax_param_3];
++	cvta.to.global.u64 	%rd2, %rd29;
++	cvta.to.global.u64 	%rd3, %rd31;
++	mov.u32 	%r16, %ntid.x;
++	mov.u32 	%r17, %ctaid.x;
++	mov.u32 	%r18, %tid.x;
++	mad.lo.s32 	%r1, %r17, %r16, %r18;
++	setp.ge.s32 	%p1, %r1, %r13;
++	@%p1 bra 	$L__BB0_42;
++
++	cvt.s64.s32 	%rd4, %r13;
++	mul.lo.s32 	%r19, %r13, 3;
++	cvt.s64.s32 	%rd32, %r19;
++	add.s64 	%rd33, %rd32, %rd4;
++	add.s64 	%rd34, %rd33, %rd4;
++	mul.lo.s64 	%rd35, %rd34, 12;
++	add.s64 	%rd5, %rd2, %rd35;
++	mul.wide.s32 	%rd36, %r13, 12;
++	add.s64 	%rd6, %rd5, %rd36;
++	cvt.s64.s32 	%rd7, %r1;
++	mul.wide.s32 	%rd37, %r1, 4;
++	add.s64 	%rd38, %rd3, %rd37;
++	ld.global.f32 	%f1, [%rd38];
++	setp.gtu.f32 	%p2, %f1, 0f00000000;
++	add.s64 	%rd39, %rd32, %rd7;
++	mul.lo.s64 	%rd40, %rd39, 12;
++	add.s64 	%rd8, %rd2, %rd40;
++	add.s64 	%rd10, %rd8, %rd36;
++	add.s64 	%rd9, %rd10, %rd36;
++	@%p2 bra 	$L__BB0_9;
++	bra.uni 	$L__BB0_2;
++
++$L__BB0_9:
++	ld.param.u32 	%r38, [relax_param_4];
++	setp.eq.s32 	%p9, %r38, 0;
++	@%p9 bra 	$L__BB0_41;
++
++	ld.param.u32 	%r39, [relax_param_4];
++	setp.eq.s32 	%p10, %r39, 5;
++	@%p10 bra 	$L__BB0_38;
++	bra.uni 	$L__BB0_11;
++
++$L__BB0_38:
++	ld.param.f32 	%f490, [relax_param_8];
++	ld.global.f32 	%f560, [%rd9];
++	mul.rn.f32 	%f427, %f560, %f560;
++	ld.global.f32 	%f561, [%rd9+4];
++	mul.rn.f32 	%f428, %f561, %f561;
++	add.rn.f32 	%f429, %f427, %f428;
++	ld.global.f32 	%f562, [%rd9+8];
++	mul.rn.f32 	%f430, %f562, %f562;
++	add.rn.f32 	%f431, %f429, %f430;
++	sqrt.rn.f32 	%f164, %f431;
++	mul.rn.f32 	%f165, %f1, %f490;
++	setp.leu.f32 	%p28, %f164, %f165;
++	@%p28 bra 	$L__BB0_40;
++
++	div.rn.f32 	%f432, %f165, %f164;
++	mul.rn.f32 	%f560, %f432, %f560;
++	mul.rn.f32 	%f561, %f432, %f561;
++	mul.rn.f32 	%f562, %f432, %f562;
++
++$L__BB0_40:
++	ld.param.f32 	%f491, [relax_param_6];
++	ld.global.f32 	%f433, [%rd8];
++	sub.rn.f32 	%f434, %f560, %f433;
++	ld.global.f32 	%f435, [%rd8+4];
++	sub.rn.f32 	%f436, %f561, %f435;
++	ld.global.f32 	%f437, [%rd8+8];
++	sub.rn.f32 	%f438, %f562, %f437;
++	rcp.rn.f32 	%f439, %f491;
++	mul.rn.f32 	%f440, %f439, %f434;
++	mul.rn.f32 	%f441, %f439, %f436;
++	mul.rn.f32 	%f442, %f439, %f438;
++	st.global.f32 	[%rd10], %f440;
++	st.global.f32 	[%rd10+4], %f441;
++	st.global.f32 	[%rd10+8], %f442;
++	st.global.f32 	[%rd8], %f560;
++	st.global.f32 	[%rd8+4], %f561;
++	st.global.f32 	[%rd8+8], %f562;
++	bra.uni 	$L__BB0_42;
++
++$L__BB0_2:
++	ld.param.u32 	%r35, [relax_param_4];
++	setp.eq.s32 	%p3, %r35, 0;
++	@%p3 bra 	$L__BB0_8;
++
++	ld.param.u32 	%r36, [relax_param_4];
++	setp.eq.s32 	%p4, %r36, 5;
++	@%p4 bra 	$L__BB0_7;
++	bra.uni 	$L__BB0_4;
++
++$L__BB0_7:
++	mov.u32 	%r23, 0;
++	st.global.u32 	[%rd10], %r23;
++	st.global.u32 	[%rd10+4], %r23;
++	st.global.u32 	[%rd10+8], %r23;
++	st.global.u32 	[%rd8], %r23;
++	st.global.u32 	[%rd8+4], %r23;
++	st.global.u32 	[%rd8+8], %r23;
++	bra.uni 	$L__BB0_42;
++
++$L__BB0_41:
++	ld.param.f32 	%f496, [relax_param_10];
++	ld.param.f32 	%f495, [relax_param_7];
++	ld.param.u32 	%r45, [relax_param_3];
++	cvt.s64.s32 	%rd95, %r45;
++	ld.param.f32 	%f494, [relax_param_11];
++	ld.param.f32 	%f493, [relax_param_9];
++	ld.param.f32 	%f492, [relax_param_6];
++	ld.param.u32 	%r44, [relax_param_5];
++	setp.eq.s32 	%p29, %r44, 0;
++	selp.f32 	%f443, 0f41E00000, 0f44020000, %p29;
++	mul.rn.f32 	%f444, %f443, %f493;
++	selp.f32 	%f445, 0fC11CF5C3, 0fBFACCCCD, %p29;
++	mul.rn.f32 	%f446, %f445, %f494;
++	add.s64 	%rd92, %rd95, %rd7;
++	mul.lo.s64 	%rd93, %rd92, 12;
++	add.s64 	%rd94, %rd2, %rd93;
++	ld.global.f32 	%f447, [%rd94];
++	mov.f32 	%f448, 0f00000000;
++	sub.rn.f32 	%f449, %f448, %f447;
++	ld.global.f32 	%f450, [%rd94+4];
++	sub.rn.f32 	%f451, %f448, %f450;
++	ld.global.f32 	%f452, [%rd94+8];
++	sub.rn.f32 	%f453, %f446, %f452;
++	mul.rn.f32 	%f454, %f1, %f495;
++	mul.rn.f32 	%f455, %f454, %f449;
++	mul.rn.f32 	%f456, %f454, %f451;
++	mul.rn.f32 	%f457, %f454, %f453;
++	ld.global.f32 	%f458, [%rd8];
++	mul.rn.f32 	%f459, %f444, %f458;
++	ld.global.f32 	%f460, [%rd8+4];
++	mul.rn.f32 	%f461, %f444, %f460;
++	ld.global.f32 	%f462, [%rd8+8];
++	mul.rn.f32 	%f463, %f444, %f462;
++	sub.rn.f32 	%f464, %f455, %f459;
++	sub.rn.f32 	%f465, %f456, %f461;
++	sub.rn.f32 	%f466, %f457, %f463;
++	mul.rn.f32 	%f467, %f464, %f492;
++	mul.rn.f32 	%f468, %f465, %f492;
++	mul.rn.f32 	%f469, %f466, %f492;
++	ld.global.f32 	%f470, [%rd10];
++	add.rn.f32 	%f471, %f470, %f467;
++	ld.global.f32 	%f472, [%rd10+4];
++	add.rn.f32 	%f473, %f472, %f468;
++	ld.global.f32 	%f474, [%rd10+8];
++	add.rn.f32 	%f475, %f474, %f469;
++	selp.f32 	%f476, 0f40C00000, 0f41700000, %p29;
++	mul.rn.f32 	%f477, %f476, %f496;
++	mul.rn.f32 	%f478, %f477, %f492;
++	add.rn.f32 	%f479, %f478, 0f3F800000;
++	mul.rn.f32 	%f480, %f444, %f492;
++	mul.rn.f32 	%f481, %f480, %f492;
++	add.rn.f32 	%f482, %f481, %f479;
++	div.rn.f32 	%f483, %f492, %f482;
++	mul.rn.f32 	%f484, %f483, %f471;
++	mul.rn.f32 	%f485, %f483, %f473;
++	mul.rn.f32 	%f486, %f483, %f475;
++	add.rn.f32 	%f487, %f484, %f458;
++	add.rn.f32 	%f488, %f485, %f460;
++	add.rn.f32 	%f489, %f486, %f462;
++	st.global.f32 	[%rd9], %f487;
++	st.global.f32 	[%rd9+4], %f488;
++	st.global.f32 	[%rd9+8], %f489;
++	bra.uni 	$L__BB0_42;
++
++$L__BB0_8:
++	mov.u32 	%r24, 0;
++	st.global.u32 	[%rd9], %r24;
++	st.global.u32 	[%rd9+4], %r24;
++	st.global.u32 	[%rd9+8], %r24;
++	bra.uni 	$L__BB0_42;
++
++$L__BB0_11:
++	ld.param.u64 	%rd102, [relax_param_1];
++	cvta.to.global.u64 	%rd101, %rd102;
++	ld.param.u32 	%r40, [relax_param_4];
++	and.b32  	%r25, %r40, 1;
++	setp.eq.b32 	%p11, %r25, 1;
++	selp.b64 	%rd11, %rd5, %rd6, %p11;
++	selp.b64 	%rd12, %rd6, %rd5, %p11;
++	mul.lo.s64 	%rd43, %rd7, 12;
++	add.s64 	%rd44, %rd11, %rd43;
++	ld.global.f32 	%f557, [%rd44];
++	ld.global.f32 	%f558, [%rd44+4];
++	ld.global.f32 	%f559, [%rd44+8];
++	add.s64 	%rd46, %rd101, %rd37;
++	ld.global.u32 	%r2, [%rd46];
++	ld.global.u32 	%r3, [%rd46+4];
++	setp.le.s32 	%p12, %r3, %r2;
++	mov.f32 	%f551, 0f00000000;
++	mov.f32 	%f552, %f551;
++	mov.f32 	%f553, %f551;
++	mov.f32 	%f554, %f551;
++	mov.f32 	%f555, %f551;
++	mov.f32 	%f556, %f551;
++	@%p12 bra 	$L__BB0_35;
++
++	ld.param.u64 	%rd104, [relax_param_1];
++	cvta.to.global.u64 	%rd103, %rd104;
++	ld.param.u32 	%r43, [relax_param_5];
++	add.s64 	%rd13, %rd2, %rd43;
++	ld.global.f32 	%f5, [%rd13];
++	ld.global.f32 	%f6, [%rd13+4];
++	ld.global.f32 	%f7, [%rd13+8];
++	add.s32 	%r5, %r2, 1;
++	max.s32 	%r27, %r3, %r5;
++	sub.s32 	%r28, %r27, %r2;
++	and.b32  	%r6, %r28, 1;
++	mul.wide.s32 	%rd48, %r2, 4;
++	add.s64 	%rd15, %rd103, %rd48;
++	setp.eq.s32 	%p13, %r43, 0;
++	@%p13 bra 	$L__BB0_24;
++
++	setp.eq.s32 	%p14, %r6, 0;
++	mov.f32 	%f556, 0f00000000;
++	mov.u32 	%r55, %r2;
++	mov.f32 	%f555, %f556;
++	mov.f32 	%f554, %f556;
++	mov.f32 	%f553, %f556;
++	mov.f32 	%f552, %f556;
++	mov.f32 	%f551, %f556;
++	@%p14 bra 	$L__BB0_17;
++
++	ld.global.u32 	%r29, [%rd15];
++	cvt.s64.s32 	%rd16, %r29;
++	mul.wide.s32 	%rd49, %r29, 12;
++	add.s64 	%rd50, %rd2, %rd49;
++	ld.global.f32 	%f194, [%rd50];
++	sub.rn.f32 	%f195, %f5, %f194;
++	ld.global.f32 	%f196, [%rd50+4];
++	sub.rn.f32 	%f197, %f6, %f196;
++	ld.global.f32 	%f198, [%rd50+8];
++	sub.rn.f32 	%f199, %f7, %f198;
++	add.s64 	%rd51, %rd11, %rd49;
++	ld.global.f32 	%f8, [%rd51];
++	sub.rn.f32 	%f200, %f557, %f8;
++	ld.global.f32 	%f9, [%rd51+4];
++	sub.rn.f32 	%f201, %f558, %f9;
++	ld.global.f32 	%f10, [%rd51+8];
++	sub.rn.f32 	%f202, %f559, %f10;
++	add.rn.f32 	%f11, %f195, %f200;
++	add.rn.f32 	%f12, %f197, %f201;
++	add.rn.f32 	%f13, %f199, %f202;
++	mul.rn.f32 	%f203, %f195, %f195;
++	mul.rn.f32 	%f204, %f197, %f197;
++	add.rn.f32 	%f205, %f203, %f204;
++	mul.rn.f32 	%f206, %f199, %f199;
++	add.rn.f32 	%f14, %f205, %f206;
++	mul.)PTX"
++R"PTX(rn.f32 	%f207, %f11, %f11;
++	mul.rn.f32 	%f208, %f12, %f12;
++	add.rn.f32 	%f209, %f207, %f208;
++	mul.rn.f32 	%f210, %f13, %f13;
++	add.rn.f32 	%f211, %f209, %f210;
++	sqrt.rn.f32 	%f15, %f211;
++	setp.leu.f32 	%p15, %f15, 0f322BCC77;
++	mov.f32 	%f554, 0f00000000;
++	mov.f32 	%f555, %f554;
++	mov.f32 	%f556, %f554;
++	@%p15 bra 	$L__BB0_16;
++
++	sqrt.rn.f32 	%f212, %f14;
++	sub.rn.f32 	%f213, %f212, %f15;
++	div.rn.f32 	%f214, %f213, %f15;
++	shl.b64 	%rd52, %rd16, 2;
++	add.s64 	%rd53, %rd3, %rd52;
++	ld.global.f32 	%f215, [%rd53];
++	add.rn.f32 	%f216, %f1, %f215;
++	div.rn.f32 	%f217, %f1, %f216;
++	mul.rn.f32 	%f218, %f214, %f217;
++	mul.rn.f32 	%f219, %f11, %f218;
++	mul.rn.f32 	%f220, %f12, %f218;
++	mul.rn.f32 	%f221, %f13, %f218;
++	add.rn.f32 	%f554, %f219, 0f00000000;
++	add.rn.f32 	%f555, %f220, 0f00000000;
++	add.rn.f32 	%f556, %f221, 0f00000000;
++
++$L__BB0_16:
++	add.s32 	%r55, %r2, 1;
++	sub.rn.f32 	%f222, %f8, %f557;
++	add.rn.f32 	%f551, %f222, 0f00000000;
++	sub.rn.f32 	%f223, %f9, %f558;
++	add.rn.f32 	%f552, %f223, 0f00000000;
++	sub.rn.f32 	%f224, %f10, %f559;
++	add.rn.f32 	%f553, %f224, 0f00000000;
++
++$L__BB0_17:
++	add.s32 	%r49, %r2, 1;
++	setp.le.s32 	%p16, %r3, %r49;
++	@%p16 bra 	$L__BB0_35;
++
++	ld.param.u64 	%rd97, [relax_param_1];
++	cvta.to.global.u64 	%rd96, %rd97;
++	mul.wide.s32 	%rd54, %r55, 4;
++	add.s64 	%rd55, %rd96, %rd54;
++	add.s64 	%rd105, %rd55, 4;
++
++$L__BB0_19:
++	ld.global.u32 	%r30, [%rd105+-4];
++	cvt.s64.s32 	%rd19, %r30;
++	mul.wide.s32 	%rd56, %r30, 12;
++	add.s64 	%rd57, %rd2, %rd56;
++	ld.global.f32 	%f225, [%rd57];
++	sub.rn.f32 	%f226, %f5, %f225;
++	ld.global.f32 	%f227, [%rd57+4];
++	sub.rn.f32 	%f228, %f6, %f227;
++	ld.global.f32 	%f229, [%rd57+8];
++	sub.rn.f32 	%f230, %f7, %f229;
++	add.s64 	%rd58, %rd11, %rd56;
++	ld.global.f32 	%f43, [%rd58];
++	sub.rn.f32 	%f231, %f557, %f43;
++	ld.global.f32 	%f44, [%rd58+4];
++	sub.rn.f32 	%f232, %f558, %f44;
++	ld.global.f32 	%f45, [%rd58+8];
++	sub.rn.f32 	%f233, %f559, %f45;
++	add.rn.f32 	%f46, %f226, %f231;
++	add.rn.f32 	%f47, %f228, %f232;
++	add.rn.f32 	%f48, %f230, %f233;
++	mul.rn.f32 	%f234, %f226, %f226;
++	mul.rn.f32 	%f235, %f228, %f228;
++	add.rn.f32 	%f236, %f234, %f235;
++	mul.rn.f32 	%f237, %f230, %f230;
++	add.rn.f32 	%f49, %f236, %f237;
++	mul.rn.f32 	%f238, %f46, %f46;
++	mul.rn.f32 	%f239, %f47, %f47;
++	add.rn.f32 	%f240, %f238, %f239;
++	mul.rn.f32 	%f241, %f48, %f48;
++	add.rn.f32 	%f242, %f240, %f241;
++	sqrt.rn.f32 	%f50, %f242;
++	setp.leu.f32 	%p17, %f50, 0f322BCC77;
++	@%p17 bra 	$L__BB0_21;
++
++	sqrt.rn.f32 	%f243, %f49;
++	sub.rn.f32 	%f244, %f243, %f50;
++	div.rn.f32 	%f245, %f244, %f50;
++	shl.b64 	%rd59, %rd19, 2;
++	add.s64 	%rd60, %rd3, %rd59;
++	ld.global.f32 	%f246, [%rd60];
++	add.rn.f32 	%f247, %f1, %f246;
++	div.rn.f32 	%f248, %f1, %f247;
++	mul.rn.f32 	%f249, %f245, %f248;
++	mul.rn.f32 	%f250, %f46, %f249;
++	mul.rn.f32 	%f251, %f47, %f249;
++	mul.rn.f32 	%f252, %f48, %f249;
++	add.rn.f32 	%f554, %f554, %f250;
++	add.rn.f32 	%f555, %f555, %f251;
++	add.rn.f32 	%f556, %f556, %f252;
++
++$L__BB0_21:
++	sub.rn.f32 	%f253, %f43, %f557;
++	add.rn.f32 	%f57, %f551, %f253;
++	sub.rn.f32 	%f254, %f44, %f558;
++	add.rn.f32 	%f58, %f552, %f254;
++	sub.rn.f32 	%f255, %f45, %f559;
++	add.rn.f32 	%f59, %f553, %f255;
++	ld.global.u32 	%r31, [%rd105];
++	cvt.s64.s32 	%rd20, %r31;
++	mul.wide.s32 	%rd61, %r31, 12;
++	add.s64 	%rd62, %rd2, %rd61;
++	ld.global.f32 	%f256, [%rd62];
++	sub.rn.f32 	%f257, %f5, %f256;
++	ld.global.f32 	%f258, [%rd62+4];
++	sub.rn.f32 	%f259, %f6, %f258;
++	ld.global.f32 	%f260, [%rd62+8];
++	sub.rn.f32 	%f261, %f7, %f260;
++	add.s64 	%rd63, %rd11, %rd61;
++	ld.global.f32 	%f60, [%rd63];
++	sub.rn.f32 	%f262, %f557, %f60;
++	ld.global.f32 	%f61, [%rd63+4];
++	sub.rn.f32 	%f263, %f558, %f61;
++	ld.global.f32 	%f62, [%rd63+8];
++	sub.rn.f32 	%f264, %f559, %f62;
++	add.rn.f32 	%f63, %f257, %f262;
++	add.rn.f32 	%f64, %f259, %f263;
++	add.rn.f32 	%f65, %f261, %f264;
++	mul.rn.f32 	%f265, %f257, %f257;
++	mul.rn.f32 	%f266, %f259, %f259;
++	add.rn.f32 	%f267, %f265, %f266;
++	mul.rn.f32 	%f268, %f261, %f261;
++	add.rn.f32 	%f66, %f267, %f268;
++	mul.rn.f32 	%f269, %f63, %f63;
++	mul.rn.f32 	%f270, %f64, %f64;
++	add.rn.f32 	%f271, %f269, %f270;
++	mul.rn.f32 	%f272, %f65, %f65;
++	add.rn.f32 	%f273, %f271, %f272;
++	sqrt.rn.f32 	%f67, %f273;
++	setp.leu.f32 	%p18, %f67, 0f322BCC77;
++	@%p18 bra 	$L__BB0_23;
++
++	sqrt.rn.f32 	%f274, %f66;
++	sub.rn.f32 	%f275, %f274, %f67;
++	div.rn.f32 	%f276, %f275, %f67;
++	shl.b64 	%rd64, %rd20, 2;
++	add.s64 	%rd65, %rd3, %rd64;
++	ld.global.f32 	%f277, [%rd65];
++	add.rn.f32 	%f278, %f1, %f277;
++	div.rn.f32 	%f279, %f1, %f278;
++	mul.rn.f32 	%f280, %f276, %f279;
++	mul.rn.f32 	%f281, %f63, %f280;
++	mul.rn.f32 	%f282, %f64, %f280;
++	mul.rn.f32 	%f283, %f65, %f280;
++	add.rn.f32 	%f554, %f554, %f281;
++	add.rn.f32 	%f555, %f555, %f282;
++	add.rn.f32 	%f556, %f556, %f283;
++
++$L__BB0_23:
++	sub.rn.f32 	%f284, %f60, %f557;
++	add.rn.f32 	%f551, %f57, %f284;
++	sub.rn.f32 	%f285, %f61, %f558;
++	add.rn.f32 	%f552, %f58, %f285;
++	sub.rn.f32 	%f286, %f62, %f559;
++	add.rn.f32 	%f553, %f59, %f286;
++	add.s64 	%rd105, %rd105, 8;
++	add.s32 	%r55, %r55, 2;
++	setp.lt.s32 	%p19, %r55, %r3;
++	@%p19 bra 	$L__BB0_19;
++	bra.uni 	$L__BB0_35;
++
++$L__BB0_4:
++	ld.param.u32 	%r37, [relax_param_4];
++	and.b32  	%r20, %r37, 1;
++	setp.eq.b32 	%p5, %r20, 1;
++	mov.pred 	%p6, 0;
++	xor.pred  	%p7, %p5, %p6;
++	not.pred 	%p8, %p7;
++	@%p8 bra 	$L__BB0_6;
++	bra.uni 	$L__BB0_5;
++
++$L__BB0_6:
++	mov.u32 	%r22, 0;
++	st.global.u32 	[%rd9], %r22;
++	st.global.u32 	[%rd9+4], %r22;
++	st.global.u32 	[%rd9+8], %r22;
++	bra.uni 	$L__BB0_42;
++
++$L__BB0_5:
++	mul.lo.s64 	%rd41, %rd7, 12;
++	add.s64 	%rd42, %rd6, %rd41;
++	mov.u32 	%r21, 0;
++	st.global.u32 	[%rd42], %r21;
++	st.global.u32 	[%rd42+4], %r21;
++	st.global.u32 	[%rd42+8], %r21;
++	bra.uni 	$L__BB0_42;
++
++$L__BB0_24:
++	ld.param.u32 	%r51, [relax_param_3];
++	shl.b32 	%r50, %r51, 1;
++	mul.wide.s32 	%rd98, %r50, 3;
++	shl.b64 	%rd66, %rd98, 2;
++	add.s64 	%rd22, %rd13, %rd66;
++	setp.eq.s32 	%p20, %r6, 0;
++	mov.f32 	%f556, 0f00000000;
++	mov.u32 	%r57, %r2;
++	mov.f32 	%f555, %f556;
++	mov.f32 	%f554, %f556;
++	mov.f32 	%f553, %f556;
++	mov.f32 	%f552, %f556;
++	mov.f32 	%f551, %f556;
++	@%p20 bra 	$L__BB0_28;
++
++	ld.global.u32 	%r32, [%rd15];
++	cvt.s64.s32 	%rd23, %r32;
++	mul.wide.s32 	%rd67, %r32, 12;
++	add.s64 	%rd68, %rd2, %rd67;
++	ld.global.f32 	%f297, [%rd68];
++	sub.rn.f32 	%f298, %f5, %f297;
++	ld.global.f32 	%f299, [%rd68+4];
++	sub.rn.f32 	%f300, %f6, %f299;
++	ld.global.f32 	%f301, [%rd68+8];
++	sub.rn.f32 	%f302, %f7, %f301;
++	add.s64 	%rd69, %rd11, %rd67;
++	ld.global.f32 	%f77, [%rd69];
++	sub.rn.f32 	%f303, %f557, %f77;
++	ld.global.f32 	%f78, [%rd69+4];
++	sub.rn.f32 	%f304, %f558, %f78;
++	ld.global.f32 	%f79, [%rd69+8];
++	sub.rn.f32 	%f305, %f559, %f79;
++	add.rn.f32 	%f80, %f298, %f303;
++	add.rn.f32 	%f81, %f300, %f304;
++	add.rn.f32 	%f82, %f302, %f305;
++	add.s64 	%rd71, %rd68, %rd66;
++	ld.global.f32 	%f306, [%rd22];
++	ld.global.f32 	%f307, [%rd71];
++	sub.rn.f32 	%f308, %f306, %f307;
++	ld.global.f32 	%f309, [%rd22+4];
++	ld.global.f32 	%f310, [%rd71+4];
++	sub.rn.f32 	%f311, %f309, %f310;
++	ld.global.f32 	%f312, [%rd22+8];
++	ld.global.f32 	%f313, [%rd71+8];
++	sub.rn.f32 	%f314, %f312, %f313;
++	mul.rn.f32 	%f315, %f308, %f308;
++	mul.rn.f32 	%f316, %f311, %f311;
++	add.rn.f32 	%f317, %f315, %f316;
++	mul.rn.f32 	%f318, %f314, %f314;
++	add.rn.f32 	%f83, %f317, %f318;
++	mul.rn.f32 	%f319, %f80, %f80;
++	mul.rn.f32 	%f320, %f81, %f81;
++	add.rn.f32 	%f321, %f319, %f320;
++	mul.rn.f32 	%f322, %f82, %f82;
++	add.rn.f32 	%f323, %f321, %f322;
++	sqrt.rn.f32 	%f84, %f323;
++	setp.leu.f32 	%p21, %f84, 0f322BCC77;
++	mov.f32 	%f554, 0f00000000;
++	mov.f32 	%f555, %f554;
++	mov.f32 	%f556, %f554;
++	@%p21 bra 	$L__BB0_27;
++
++	sqrt.rn.f32 	%f324, %f83;
++	sub.rn.f32 	%f325, %f324, %f84;
++	div.rn.f32 	%f326, %f325, %f84;
++	shl.b64 	%rd72, %rd23, 2;
++	add.s64 	%rd73, %rd3, %rd72;
++	ld.global.f32 	%f327, [%rd73];
++	add.rn.f32 	%f328, %f1, %f327;
++	div.rn.f32 	%f329, %f1, %f328;
++	mul.rn.f32 	%f330, %f326, %f329;
++	mul.rn.f32 	%f331, %f80, %f330;
++	mul.rn.f32 	%f332, %f81, %f330;
++	mul.rn.f32 	%f333, %f82, %f330;
++	add.rn.f32 	%f554, %f331, 0f00000000;
++	add.rn.f32 	%f555, %f332, 0f00000000;
++	add.rn.f32 	%f556, %f333, 0f00000000;
++
++$L__BB0_27:
++	add.s32 	%r57, %r2, 1;
++	sub.rn.f32 	%f334, %f77, %f557;
++	ad)PTX"
++R"PTX(d.rn.f32 	%f551, %f334, 0f00000000;
++	sub.rn.f32 	%f335, %f78, %f558;
++	add.rn.f32 	%f552, %f335, 0f00000000;
++	sub.rn.f32 	%f336, %f79, %f559;
++	add.rn.f32 	%f553, %f336, 0f00000000;
++
++$L__BB0_28:
++	add.s32 	%r53, %r2, 1;
++	setp.le.s32 	%p22, %r3, %r53;
++	@%p22 bra 	$L__BB0_35;
++
++	ld.param.u64 	%rd100, [relax_param_1];
++	cvta.to.global.u64 	%rd99, %rd100;
++	ld.global.f32 	%f106, [%rd22];
++	ld.global.f32 	%f107, [%rd22+4];
++	ld.global.f32 	%f108, [%rd22+8];
++	mul.wide.s32 	%rd74, %r57, 4;
++	add.s64 	%rd75, %rd99, %rd74;
++	add.s64 	%rd106, %rd75, 4;
++
++$L__BB0_30:
++	ld.global.u32 	%r33, [%rd106+-4];
++	cvt.s64.s32 	%rd26, %r33;
++	mul.wide.s32 	%rd76, %r33, 12;
++	add.s64 	%rd77, %rd2, %rd76;
++	ld.global.f32 	%f337, [%rd77];
++	sub.rn.f32 	%f338, %f5, %f337;
++	ld.global.f32 	%f339, [%rd77+4];
++	sub.rn.f32 	%f340, %f6, %f339;
++	ld.global.f32 	%f341, [%rd77+8];
++	sub.rn.f32 	%f342, %f7, %f341;
++	add.s64 	%rd78, %rd11, %rd76;
++	ld.global.f32 	%f115, [%rd78];
++	sub.rn.f32 	%f343, %f557, %f115;
++	ld.global.f32 	%f116, [%rd78+4];
++	sub.rn.f32 	%f344, %f558, %f116;
++	ld.global.f32 	%f117, [%rd78+8];
++	sub.rn.f32 	%f345, %f559, %f117;
++	add.rn.f32 	%f118, %f338, %f343;
++	add.rn.f32 	%f119, %f340, %f344;
++	add.rn.f32 	%f120, %f342, %f345;
++	add.s64 	%rd80, %rd77, %rd66;
++	ld.global.f32 	%f346, [%rd80];
++	sub.rn.f32 	%f347, %f106, %f346;
++	ld.global.f32 	%f348, [%rd80+4];
++	sub.rn.f32 	%f349, %f107, %f348;
++	ld.global.f32 	%f350, [%rd80+8];
++	sub.rn.f32 	%f351, %f108, %f350;
++	mul.rn.f32 	%f352, %f347, %f347;
++	mul.rn.f32 	%f353, %f349, %f349;
++	add.rn.f32 	%f354, %f352, %f353;
++	mul.rn.f32 	%f355, %f351, %f351;
++	add.rn.f32 	%f121, %f354, %f355;
++	mul.rn.f32 	%f356, %f118, %f118;
++	mul.rn.f32 	%f357, %f119, %f119;
++	add.rn.f32 	%f358, %f356, %f357;
++	mul.rn.f32 	%f359, %f120, %f120;
++	add.rn.f32 	%f360, %f358, %f359;
++	sqrt.rn.f32 	%f122, %f360;
++	setp.leu.f32 	%p23, %f122, 0f322BCC77;
++	@%p23 bra 	$L__BB0_32;
++
++	sqrt.rn.f32 	%f361, %f121;
++	sub.rn.f32 	%f362, %f361, %f122;
++	div.rn.f32 	%f363, %f362, %f122;
++	shl.b64 	%rd81, %rd26, 2;
++	add.s64 	%rd82, %rd3, %rd81;
++	ld.global.f32 	%f364, [%rd82];
++	add.rn.f32 	%f365, %f1, %f364;
++	div.rn.f32 	%f366, %f1, %f365;
++	mul.rn.f32 	%f367, %f363, %f366;
++	mul.rn.f32 	%f368, %f118, %f367;
++	mul.rn.f32 	%f369, %f119, %f367;
++	mul.rn.f32 	%f370, %f120, %f367;
++	add.rn.f32 	%f554, %f554, %f368;
++	add.rn.f32 	%f555, %f555, %f369;
++	add.rn.f32 	%f556, %f556, %f370;
++
++$L__BB0_32:
++	sub.rn.f32 	%f371, %f115, %f557;
++	add.rn.f32 	%f129, %f551, %f371;
++	sub.rn.f32 	%f372, %f116, %f558;
++	add.rn.f32 	%f130, %f552, %f372;
++	sub.rn.f32 	%f373, %f117, %f559;
++	add.rn.f32 	%f131, %f553, %f373;
++	ld.global.u32 	%r34, [%rd106];
++	cvt.s64.s32 	%rd27, %r34;
++	mul.wide.s32 	%rd83, %r34, 12;
++	add.s64 	%rd84, %rd2, %rd83;
++	ld.global.f32 	%f374, [%rd84];
++	sub.rn.f32 	%f375, %f5, %f374;
++	ld.global.f32 	%f376, [%rd84+4];
++	sub.rn.f32 	%f377, %f6, %f376;
++	ld.global.f32 	%f378, [%rd84+8];
++	sub.rn.f32 	%f379, %f7, %f378;
++	add.s64 	%rd85, %rd11, %rd83;
++	ld.global.f32 	%f132, [%rd85];
++	sub.rn.f32 	%f380, %f557, %f132;
++	ld.global.f32 	%f133, [%rd85+4];
++	sub.rn.f32 	%f381, %f558, %f133;
++	ld.global.f32 	%f134, [%rd85+8];
++	sub.rn.f32 	%f382, %f559, %f134;
++	add.rn.f32 	%f135, %f375, %f380;
++	add.rn.f32 	%f136, %f377, %f381;
++	add.rn.f32 	%f137, %f379, %f382;
++	add.s64 	%rd87, %rd84, %rd66;
++	ld.global.f32 	%f383, [%rd87];
++	sub.rn.f32 	%f384, %f106, %f383;
++	ld.global.f32 	%f385, [%rd87+4];
++	sub.rn.f32 	%f386, %f107, %f385;
++	ld.global.f32 	%f387, [%rd87+8];
++	sub.rn.f32 	%f388, %f108, %f387;
++	mul.rn.f32 	%f389, %f384, %f384;
++	mul.rn.f32 	%f390, %f386, %f386;
++	add.rn.f32 	%f391, %f389, %f390;
++	mul.rn.f32 	%f392, %f388, %f388;
++	add.rn.f32 	%f138, %f391, %f392;
++	mul.rn.f32 	%f393, %f135, %f135;
++	mul.rn.f32 	%f394, %f136, %f136;
++	add.rn.f32 	%f395, %f393, %f394;
++	mul.rn.f32 	%f396, %f137, %f137;
++	add.rn.f32 	%f397, %f395, %f396;
++	sqrt.rn.f32 	%f139, %f397;
++	setp.leu.f32 	%p24, %f139, 0f322BCC77;
++	@%p24 bra 	$L__BB0_34;
++
++	sqrt.rn.f32 	%f398, %f138;
++	sub.rn.f32 	%f399, %f398, %f139;
++	div.rn.f32 	%f400, %f399, %f139;
++	shl.b64 	%rd88, %rd27, 2;
++	add.s64 	%rd89, %rd3, %rd88;
++	ld.global.f32 	%f401, [%rd89];
++	add.rn.f32 	%f402, %f1, %f401;
++	div.rn.f32 	%f403, %f1, %f402;
++	mul.rn.f32 	%f404, %f400, %f403;
++	mul.rn.f32 	%f405, %f135, %f404;
++	mul.rn.f32 	%f406, %f136, %f404;
++	mul.rn.f32 	%f407, %f137, %f404;
++	add.rn.f32 	%f554, %f554, %f405;
++	add.rn.f32 	%f555, %f555, %f406;
++	add.rn.f32 	%f556, %f556, %f407;
++
++$L__BB0_34:
++	sub.rn.f32 	%f408, %f132, %f557;
++	add.rn.f32 	%f551, %f129, %f408;
++	sub.rn.f32 	%f409, %f133, %f558;
++	add.rn.f32 	%f552, %f130, %f409;
++	sub.rn.f32 	%f410, %f134, %f559;
++	add.rn.f32 	%f553, %f131, %f410;
++	add.s64 	%rd106, %rd106, 8;
++	add.s32 	%r57, %r57, 2;
++	setp.lt.s32 	%p25, %r57, %r3;
++	@%p25 bra 	$L__BB0_30;
++
++$L__BB0_35:
++	sub.s32 	%r46, %r3, %r2;
++	setp.eq.s32 	%p26, %r46, 0;
++	@%p26 bra 	$L__BB0_37;
++
++	sub.s32 	%r47, %r3, %r2;
++	ld.param.u32 	%r41, [relax_param_5];
++	setp.eq.s32 	%p27, %r41, 0;
++	selp.f32 	%f411, 0f3FACCCCD, 0f3F2B851F, %p27;
++	mul.rn.f32 	%f412, %f411, %f554;
++	mul.rn.f32 	%f413, %f411, %f555;
++	mul.rn.f32 	%f414, %f411, %f556;
++	selp.f32 	%f415, 0f3D0F5C29, 0f3EAE147B, %p27;
++	mul.rn.f32 	%f416, %f415, %f551;
++	mul.rn.f32 	%f417, %f415, %f552;
++	mul.rn.f32 	%f418, %f415, %f553;
++	add.rn.f32 	%f419, %f416, %f412;
++	add.rn.f32 	%f420, %f417, %f413;
++	add.rn.f32 	%f421, %f418, %f414;
++	cvt.rn.f32.s32 	%f422, %r47;
++	rcp.rn.f32 	%f423, %f422;
++	mul.rn.f32 	%f424, %f423, %f419;
++	mul.rn.f32 	%f425, %f423, %f420;
++	mul.rn.f32 	%f426, %f423, %f421;
++	add.rn.f32 	%f557, %f557, %f424;
++	add.rn.f32 	%f558, %f558, %f425;
++	add.rn.f32 	%f559, %f559, %f426;
++
++$L__BB0_37:
++	add.s64 	%rd91, %rd12, %rd43;
++	st.global.f32 	[%rd91], %f557;
++	st.global.f32 	[%rd91+4], %f558;
++	st.global.f32 	[%rd91+8], %f559;
++
++$L__BB0_42:
++	ret;
++
++}
++
++
++)PTX";
++    bool ok = !d.cuModuleLoadData(&module, ptx) &&
++              !d.cuModuleGetFunction(&kernel, module, "relax");
++    bytes[0]=size_t(n)*84;bytes[1]=size_t(total)*4;bytes[2]=size_t(n)*4;
++    for (int i = 0; i < 3 && ok; ++i) ok = !d.cuMemAlloc_v2(&ptr[i], bytes[i]);
++    void *old = nullptr;
++    return !d.cuCtxPopCurrent_v2(&old) && ok;
++  }
++  ~Device()
++  {
++    if (!ctx) return;
++    if (!d.cuCtxPushCurrent_v2(ctx)) {
++      for (auto v : ptr) if (v) d.cuMemFree_v2(v);
++      if (module) d.cuModuleUnload(module);
++      void *old = nullptr;
++      d.cuCtxPopCurrent_v2(&old);
++    }
++    d.cuDevicePrimaryCtxRelease_v2(device);
++  }
++};
++}  // namespace
++
++
++#define __device__
++#define __global__
++struct Dim {int x;};
++static thread_local Dim blockIdx{},blockDim{},threadIdx{};
++namespace {
++// SPDX-License-Identifier: GPL-2.0-or-later
++struct Vec {
++ float x,y,z;
++ __device__ Vec operator+(Vec b)const{return {x+b.x,y+b.y,z+b.z};}
++ __device__ Vec operator-(Vec b)const{return {x-b.x,y-b.y,z-b.z};}
++ __device__ Vec operator*(float t)const{return {x*t,y*t,z*t};}
++ __device__ float length()const{return sqrtf(x*x+y*y+z*z);}
++};
++extern "C" __global__ void relax(Vec *buf,const int *csr,const float *w,
++ int n,int pass,int soft,float h,float strength,float limit,float stiff,float damp,float gravity)
++{
++ const int i=blockIdx.x*blockDim.x+threadIdx.x;
++ if(i>=n)return;
++ const Vec zero={};
++ const Vec *p=buf,*acc=p+n,*rest=p+2*n;
++ Vec *d=buf+3*n,*v=d+n,*a=v+n,*b=a+n;
++ const float weight=w[i];
++ if(weight<=0){if(pass==0)a[i]=zero;else if(pass==5){v[i]=zero;d[i]=zero;}
++                else if(pass%2)b[i]=zero;else a[i]=zero;return;}
++ if(pass==0){
++   const float k=(soft?520.f:28.f)*stiff;
++   Vec force=(Vec{0,0,(soft?-1.35f:-9.81f)*gravity}-acc[i])*(weight*strength);
++   a[i]=d[i]+(v[i]+(force-d[i]*k)*h)*(h/(1.f+(soft?15.f:6.f)*damp*h+k*h*h));
++   return;
++ }
++ if(pass==5){
++   float len=a[i].length(),cap=weight*limit;
++   Vec next=len>cap?a[i]*(cap/len):a[i];
++   v[i]=(next-d[i])*(1.f/h);
++   d[i]=next;
++   return;
++ }
++ const Vec *src=pass%2?a:b;
++ Vec *dst=pass%2?b:a;
++ Vec u=src[i],correction={},mean={};
++ int degree=csr[i+1]-csr[i];
++ for(int t=csr[i];t<csr[i+1];++t){
++   int j=csr[t];
++   Vec edge=p[i]-p[j],delta=edge+(u-src[j]);
++   float target=soft?edge.length():(rest[i]-rest[j]).length(),len=delta.length();
++   if(len>1e-8f)correction=correction+delta*((target-len)/len*(weight/(weight+w[j])));
++   mean=mean+(src[j]-u);
++ }
++ if(degree)u=u+(correction*(soft?.67f:1.35f)+mean*(soft?.34f:.035f))*(1.f/degree);
++ dst[i]=u;
++}
++struct Bake {
++ Device g;
++ int n;
++ bool gpu=false;
++ std::vector<Vec> mem;
++ std::vector<int> links;
++ std::vector<float> weights;
++ Bake(int count,const int *csr,const float *w):n(count),mem(count*7),links(csr,csr+csr[count]),weights(w,w+count){}
++ bool init(){
++  if(!g.init(n,unsigned(links.size())))return false;
++  auto &f=g.d;
++  if(f.cuCtxPushCurrent_v2(g.ctx))return false;
++  bool ok=!f.cuMemcpyHtoD_v2(g.ptr[0],mem.data(),g.bytes[0]) &&
++          !f.cuMemcpyHtoD_v2(g.ptr[1],links.data(),g.bytes[1]) &&
++          !f.cuMemcpyHtoD_v2(g.ptr[2],weights.data(),g.bytes[2]);
++  void *old=nullptr;
++  return !f.cuCtxPopCurrent_v2(&old)&&ok;
++ }
++};
++static int simulate(void *handle,const Vec *source,Vec *out,int first,int soft,int steps,
++                 float h,float strength,float limit,float stiff,float damp,float gravity){
++ if(!handle||!source||!out||steps<1||steps>32||!(h>0&&h<=.02f))return 0;
++ auto &s=*static_cast<Bake*>(handle);
++ int n=s.n;size_t bytes=size_t(n)*12;
++ if(!s.gpu){
++  if(first)std::fill(s.mem.begin()+3*n,s.mem.end(),Vec{});
++  memcpy(s.mem.data(),source,bytes*(first?3:2));
++  for(int j=0;j<steps;++j)for(int pass=0;pass<6;++pass)for(int i=0;i<n;++i){
++    threadIdx.x=i;relax(s.mem.data(),s.links.data(),s.weights.data(),n,pass,soft,h,strength,limit,stiff,damp,gravity);
++  }
++  memcpy(out,s.mem.data()+3*n,bytes);return 1;
++ }
++ auto &g=s.g;auto &d=g.d;
++ if(d.cuCtxPushCurrent_v2(g.ctx))return 0;
++ bool ok=!d.cuMemcpyHtoD_v2(g.ptr[0],source,bytes*(first?3:2));
++ if(first&&ok)ok=!d.cuMemcpyHtoD_v2(g.ptr[0]+3*bytes,s.mem.data(),2*bytes);
++ for(int j=0;j<steps&&ok;++j)for(int pass=0;pass<6&&ok;++pass){
++  void *args[]={&g.ptr[0],&g.ptr[1],&g.ptr[2],&n,&pass,&soft,&h,&strength,&limit,&stiff,&damp,&gravity};
++  ok=!d.cuLaunchKernel(g.kernel,(n+127)/128,1,1,128,1,1,0,nullptr,args,nullptr);
++ }
++ if(ok)ok=!d.cuMemcpyDtoH_v2(out,g.ptr[0]+3*bytes,bytes);
++ void *old=nullptr;return !d.cuCtxPopCurrent_v2(&old)&&ok;
++}
++}
++namespace live04 {
++struct Solver {
++  std::unique_ptr<Bake> session;
++  std::vector<int> pairs;
++  std::vector<Vec> input, last, prev, output;
++  float frame=0, fps=0;
++  bool cloth=false;
++  int history=0;
++};
++static_assert(sizeof(Vec)==3*sizeof(float));
++
++Solver *create(int n,int count,const int *pairs,const float *weights,bool cuda)
++{
++  if(n<1||n>1000000||count<1||count>16000000)return nullptr;
++  std::vector<int> csr(n+1+2*count);
++  csr[0]=n+1;
++  for(int i=0;i<2*count;i++){
++    if(unsigned(pairs[i])>=unsigned(n))return nullptr;
++    ++csr[1+pairs[i]];
++  }
++  for(int i=0;i<n;++i){
++    if(!(weights[i]>=0&&weights[i]<=1))return nullptr;
++    csr[i+1]+=csr[i];
++  }
++  std::vector<int> cursor(csr.begin(),csr.begin()+n);
++  for(int side=0;side<2;++side){
++    for(int e=0;e<count;++e){
++      csr[cursor[pairs[2*e+side]]++]=pairs[2*e+1-side];
++    }
++  }
++  auto s=std::make_unique<Solver>();
++  s->session=std::make_unique<Bake>(n,csr.data(),weights);
++  if(cuda&&!s->session->init())return nullptr;
++  s->session->gpu=cuda;
++  s->pairs.assign(pairs,pairs+count*2);
++  s->input.resize(3*n);s->last.resize(n);s->prev.resize(n);s->output.resize(n);
++  return s.release();
++}
++void destroy(Solver *s){delete s;}
++bool matches(Solver *s,int n,int count,const int *pairs,const float *weights,bool cuda)
++{
++  return s&&s->session->n==n&&s->session->gpu==cuda&&s->pairs.size()==size_t(count)*2&&
++         !std::memcmp(s->pairs.data(),pairs,sizeof(int)*size_t(count)*2)&&
++         !std::memcmp(s->session->weights.data(),weights,n*sizeof(float));
++}
++bool solve(Solver *s,const Params &par,float frame,float fps,const float *xyz,float *delta)
++{
++  if(!s||!(fps>=8&&fps<=240)||!std::isfinite(frame)||par.cuda!=s->session->gpu)return false;
++  const int n=s->session->n;
++  const size_t bytes=n*sizeof(Vec);
++  if(s->history&&s->frame==frame&&fps==s->fps&&par.cloth==s->cloth&&
++     !std::memcmp(xyz,s->last.data(),bytes)){
++    std::memcpy(delta,s->output.data(),bytes);
++    return true;
++  }
++  if(frame!=s->frame+1||fps!=s->fps||par.cloth!=s->cloth)s->history=0;
++  s->fps=fps;s->frame=frame;s->cloth=par.cloth;
++  std::memcpy(s->input.data(),xyz,bytes);
++  if(!s->history)std::memcpy(s->input.data()+2*n,xyz,bytes);
++  for(int i=0;i<n;i++){
++    const Vec x=s->input[i];
++    if(!std::isfinite(x.x)||!std::isfinite(x.y)||!std::isfinite(x.z))return false;
++    Vec a={};
++    if(s->history>=2){
++      a=((x-s->last[i])-(s->last[i]-s->prev[i]))*(fps*fps);
++      a.x=std::clamp(a.x,-35.f,35.f);
++      a.y=std::clamp(a.y,-35.f,35.f);
++      a.z=std::clamp(a.z,-35.f,35.f);
++    }
++    s->input[n+i]=a;
++  }
++  const int steps=std::max({2,int(std::ceil(51.f/fps)),
++                            par.substeps?par.substeps:int(std::ceil(100.f/fps))});
++  if(!simulate(s->session.get(),s->input.data(),s->output.data(),!s->history,!par.cloth,
++               steps,1.f/(fps*steps),par.drive,par.travel,par.stiffness,par.damping,par.gravity)){
++    s->history=0;return false;
++  }
++  for(const Vec &v:s->output){
++    if(!(v.length()<=par.travel+0.0001f)){s->history=0;return false;}
++  }
++  s->prev.swap(s->last);
++  std::memcpy(s->last.data(),xyz,bytes);
++  s->history=std::min(s->history+1,2);
++  std::memcpy(delta,s->output.data(),bytes);
++  return true;
++}
++}
+diff --git a/source/blender/modifiers/intern/MOD_live_engine.hh b/source/blender/modifiers/intern/MOD_live_engine.hh
+new file mode 100644
+--- /dev/null
++++ b/source/blender/modifiers/intern/MOD_live_engine.hh
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++namespace live04 {
++struct Params {
++  int substeps;
++  float drive,travel,stiffness,damping,gravity;
++  bool cloth,cuda;
++};
++class Solver;
++Solver *create(int n, int edge_count, const int *pairs, const float *weights, bool cuda);
++void destroy(Solver *s);
++bool matches(Solver *s,int n,int count,const int *pairs,const float *weights,bool cuda);
++bool solve(Solver *s,const Params &par,float frame,float fps,const float *xyz,float *delta);
++}
+diff --git a/source/blender/modifiers/intern/MOD_live_physics.cc b/source/blender/modifiers/intern/MOD_live_physics.cc
+new file mode 100644
+--- /dev/null
++++ b/source/blender/modifiers/intern/MOD_live_physics.cc
+@@ -0,0 +1,166 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#include <algorithm>
++#include <vector>
++#include <cstdio>
++#include <cstdlib>
++#include "MEM_guardedalloc.h"
++#include "BLI_math_matrix.h"
++#include "BLI_math_vector.h"
++#include "BLT_translation.hh"
++#include "DNA_mesh_types.h"
++#include "DNA_meshdata_types.h"
++#include "DNA_object_types.h"
++#include "DNA_scene_types.h"
++#include "DNA_screen_types.h"
++#include "BKE_deform.hh"
++#include "BKE_modifier.hh"
++#include "DEG_depsgraph_query.hh"
++#include "DEG_depsgraph_build.hh"
++#include "UI_interface_layout.hh"
++#include "UI_resources.hh"
++#include "RNA_prototypes.hh"
++#include "RNA_types.hh"
++#include "MOD_modifiertypes.hh"
++#include "MOD_ui_common.hh"
++#include "MOD_util.hh"
++#include "MOD_live_engine.hh"
++
++namespace {
++struct State {
++  live04::Solver *solver = nullptr;
++  std::vector<float> xyz, weights, delta;
++  std::vector<int> edges;
++  ~State() { live04::destroy(solver); }
++};
++static void init_data(ModifierData *md)
++{
++  auto *m=reinterpret_cast<LivePhysicsModifierData *>(md);
++  m->drive=0.8f;
++  m->travel=0.025f;
++  m->stiffness=m->damping=m->gravity=1.0f;
++  md->mode &= ~eModifierMode_Render;
++}
++static void free_runtime(void *runtime)
++{
++  if(runtime) MEM_delete(static_cast<State *>(runtime));
++}
++static void free_data(ModifierData *md)
++{
++  free_runtime(md->runtime);
++  md->runtime=nullptr;
++}
++static void mask(ModifierData *, CustomData_MeshMasks *data)
++{
++  data->vmask |= CD_MASK_MDEFORMVERT;
++}
++static bool depends(Scene *,ModifierData *) {return true;}
++static void relation(ModifierData *,const ModifierUpdateDepsgraphContext *ctx)
++{
++  DEG_add_depends_on_transform_relation(ctx->node,"Live Physics transform");
++}
++static void deform_verts(ModifierData *md,const ModifierEvalContext *ctx,Mesh *mesh,
++                         blender::MutableSpan<blender::float3> positions)
++{
++  if(ctx->flag & (MOD_APPLY_RENDER|MOD_APPLY_ORCO))return;
++  auto &m=*reinterpret_cast<LivePhysicsModifierData *>(md);
++  Object *o=ctx->object;
++  auto fail=[&](const char *why){
++    free_data(md);
++    BKE_modifier_set_error(o,md,"%s",why);
++  };
++  if(!mesh||positions.is_empty()||positions.size()!=mesh->verts_num||positions.size()>1000000||
++     mesh->edges_num<1||mesh->edges_num>16000000){
++    fail("Live Physics requires a stable mesh with 1 to 1000000 vertices and edges");return;
++  }
++  const MDeformVert *dv=nullptr;
++  int group=-1;
++  MOD_get_vgroup(o,mesh,m.defgrp_name,&dv,&group);
++  if(!dv||group<0){fail("Choose a movement group or invert a pin group");return;}
++  if(!md->runtime)md->runtime=MEM_new<State>("Live Physics state");
++  auto &state=*static_cast<State *>(md->runtime);
++  const int n=mesh->verts_num;
++  state.weights.resize(n);state.xyz.resize(3*n);state.delta.resize(3*n);
++  bool mobile=false;
++  for(int i=0;i<n;++i){
++    float w=BKE_defvert_find_weight(dv+i,group);
++    state.weights[i]=(m.flag&1)?1.0f-w:w;
++    mobile |= state.weights[i]>0.0f;
++    mul_v3_m4v3(&state.xyz[3*i],o->object_to_world().ptr(),positions[i]);
++  }
++  if(!mobile){fail("The selected mask leaves no moving vertices");return;}
++  const auto edges=mesh->edges();
++  state.edges.resize(2*edges.size());
++  for(const int i:edges.index_range()){
++    state.edges[2*i]=edges[i][0];state.edges[2*i+1]=edges[i][1];
++  }
++  bool cuda=(m.flag&2)!=0;
++  if(!live04::matches(state.solver,n,mesh->edges_num,state.edges.data(),state.weights.data(),cuda)){
++    live04::destroy(state.solver);
++    state.solver=live04::create(n,mesh->edges_num,state.edges.data(),state.weights.data(),cuda);
++    if(!state.solver){fail("Cannot start solver. Disable CUDA to use CPU");return;}
++    if(std::getenv("BLENDER_PHYSICS_TRACE"))
++      std::fprintf(stderr,"Live Physics 04 active on %s, %d vertices\n",cuda?"CUDA":"CPU",n);
++  }
++  const auto &r=DEG_get_evaluated_scene(ctx->depsgraph)->r;
++  live04::Params params{m.substeps,m.drive,m.travel,m.stiffness,m.damping,m.gravity,
++                        (m.flag&4)!=0,cuda};
++  if(!live04::solve(state.solver,params,DEG_get_ctime(ctx->depsgraph),float(r.frs_sec)/r.frs_sec_base,
++                   state.xyz.data(),state.delta.data())){
++    fail("Live solve failed. Check frame rate and device");return;
++  }
++  for(int i=0;i<n;++i){
++    float *offset=&state.delta[3*i];
++    mul_mat3_m4_v3(o->world_to_object().ptr(),offset);
++    add_v3_v3(positions[i],offset);
++  }
++}
++static void panel_draw(const bContext *,Panel *panel)
++{
++  PointerRNA ob_ptr;
++  PointerRNA *ptr=modifier_panel_get_property_pointers(panel,&ob_ptr);
++  uiLayout *layout=panel->layout;
++  layout->use_property_split_set(true);
++  layout->label(RPT_("Viewport preview, no contacts"),ICON_INFO);
++  modifier_vgroup_ui(layout,ptr,&ob_ptr,"vertex_group","invert_vertex_group",std::nullopt);
++  for(const char *id:{"use_cuda","cloth_mode","drive","stiffness","damping","gravity","travel","substeps"}){
++    layout->prop(ptr,id,UI_ITEM_NONE,std::nullopt,ICON_NONE);
++  }
++  modifier_error_message_draw(layout,ptr);
++}
++static void panel_register(ARegionType *region){modifier_panel_register(region,eModifierType_LivePhysics,panel_draw);}
++} // namespace
++ModifierTypeInfo modifierType_LivePhysics = {
++    /*idname*/ "LivePhysics",
++    /*name*/ N_("Live Physics"),
++    /*struct_name*/ "LivePhysicsModifierData",
++    /*struct_size*/ sizeof(LivePhysicsModifierData),
++    /*srna*/ &RNA_LivePhysicsModifier,
++    /*type*/ ModifierTypeType::OnlyDeform,
++    /*flags*/ eModifierTypeFlag_AcceptsMesh,
++    /*icon*/ ICON_MOD_SOFT,
++
++    /*copy_data*/ BKE_modifier_copydata_generic,
++
++    /*deform_verts*/ deform_verts,
++    /*deform_matrices*/ nullptr,
++    /*deform_verts_EM*/ nullptr,
++    /*deform_matrices_EM*/ nullptr,
++    /*modify_mesh*/ nullptr,
++    /*modify_geometry_set*/ nullptr,
++
++    /*init_data*/ init_data,
++    /*required_data_mask*/ mask,
++    /*free_data*/ free_data,
++    /*is_disabled*/ nullptr,
++    /*update_depsgraph*/ relation,
++    /*depends_on_time*/ depends,
++    /*depends_on_normals*/ nullptr,
++    /*foreach_ID_link*/ nullptr,
++    /*foreach_tex_link*/ nullptr,
++    /*free_runtime_data*/ free_runtime,
++    /*panel_register*/ panel_register,
++    /*blend_write*/ nullptr,
++    /*blend_read*/ nullptr,
++    /*foreach_cache*/ nullptr,
++    /*foreach_working_space_color*/ nullptr,
++};
